@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: GPL-2.0
-VERSION = 7
-PATCHLEVEL = 4
+VERSION = 1
+PATCHLEVEL = 0
 SUBLEVEL = 0
-EXTRAVERSION = -rc4
-NAME = Baby Opossum Posse
+EXTRAVERSION = -Pre-alpha
+NAME = HM-OS Pre-alpha 1.0.0
 
 # *DOCUMENTATION*
 # To see a list of typical targets execute "make help"
