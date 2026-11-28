@@ -1,1 +1,14 @@
-BOOT
+#include <stdio.h>
+
+int main()
+{
+    int booting_up = 1;
+
+    if (booting_up == 1)
+    {
+        printf("Finished!\n");
+        booting_up = 0;
+    }
+
+    return 0;
+}
