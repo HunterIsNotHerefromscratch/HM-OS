@@ -2,13 +2,6 @@
 
 int main()
 {
-    int booting_up = 1;
-
-    if (booting_up == 1)
-    {
-        printf("Finished!\n");
-        booting_up = 0;
-    }
-
+    printf("Placeholder Boot Animation\n");
     return 0;
 }
