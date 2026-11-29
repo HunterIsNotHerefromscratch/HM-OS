@@ -3,5 +3,55 @@
 int main(void)
 {
     printf("Starting prosseses....\n");
+
+    #include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+
+int main(void)
+{
+    printf("Starting prosseses....\n");
+
+    printf("Starting HM-GPU...\n");
+
+    pid_t pid = fork();
+
+    if (pid < 0)
+    {
+        perror("HM-GPU: fork failed");
+        return 1;
+    }
+
+    if (pid == 0)
+    {
+        execl("/HM-Hardwere-helper/HM-GPU.c",
+              "HM-GPU.c",
+              (char *)NULL);
+
+        perror("HM-GPU: execution failed");
+        _exit(127);
+    }
+
+    int status;
+
+    if (waitpid(pid, &status, 0) < 0)
+    {
+        perror("HM-GPU: waitpid failed");
+        return 1;
+    }
+
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    {
+        fprintf(stderr, "HM-GPU failed!\n");
+        return 1;
+    }
+
+    printf("HM-GPU finished successfully.\n");
+
+    /* Continue starting the other HM-OS components here. */
+
+}
     return 0;
 }
