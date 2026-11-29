@@ -4,8 +4,8 @@
 int main(void)
 {
     /* Set initial HM-OS state */
-    system("mkdir -p /etc");
-    system("printf 'HM_OS_BOOTING_UP=1\\nHM_OS_DESKTOP=0\\n' > /etc/hm-os.conf");
+    system("mkdir -p /con");
+    system("printf 'HM_OS_BOOTING_UP=1\\nHM_OS_DESKTOP=0\\n' > /Con/hm-os.conf");
 
     /* Start HM-BOOT */
     int ret = system("/HM-OS/HM-OS/BOOT");
