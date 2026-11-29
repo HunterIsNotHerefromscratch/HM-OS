@@ -74,11 +74,11 @@ HUI_Result HUI_Init(HUI_Platform platform)
     if (initialized)
         return HUI_ERROR;
 
-    fb_fd = open("/dev/fb0", O_RDWR);
+    fb_fd = open("HM-OS/dev/fb0", O_RDWR);
 
     if (fb_fd < 0)
     {
-        perror("H-UI: Cannot open /dev/fb0");
+        perror("H-UI: Cannot open HM/dev/fb0. This may be due to The fact that your system has been modified. you may need to factory reset your device. withput this the GUI can not render.");
         return HUI_ERROR;
     }
 
@@ -102,7 +102,7 @@ HUI_Result HUI_Init(HUI_Platform platform)
         var.yres == 0)
     {
         fprintf(stderr,
-            "H-UI: Unsupported framebuffer format\n");
+            "H-UI: Unsupported framebuffer format. This may be becuase you or someone elase modified the framebuffer.\n");
 
         close(fb_fd);
         fb_fd = -1;
@@ -129,7 +129,7 @@ HUI_Result HUI_Init(HUI_Platform platform)
 
     if (fb == MAP_FAILED)
     {
-        perror("H-UI: Cannot map framebuffer");
+        perror("H-UI: Cannot map framebuffer. This could be becuase you are not using more or equal ro the mimuim amont of RAM.");
 
         fb = NULL;
         close(fb_fd);
