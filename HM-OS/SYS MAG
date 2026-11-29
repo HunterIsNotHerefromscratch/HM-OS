@@ -1,1 +1,815 @@
 
+#define _GNU_SOURCE
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <string.h>
+#include <unistd.h>
+#include <signal.h>
+#include <errno.h>
+#include <time.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <limits.h>
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <sys/sysinfo.h>
+
+#define HM_SM_SOCKET "/con/sys-mag.sock"
+#define HM_SM_LOG "/con/sys-mag.log"
+
+#define HM_SM_MAX_APPS 256
+#define HM_SM_NAME 128
+#define HM_SM_MESSAGE 512
+
+#define HM_SM_INACTIVE_TIME 30
+#define HM_SM_CPU_LIMIT 99.0
+#define HM_SM_GPU_LIMIT 99.5
+#define HM_SM_RAM_LIMIT 0.1
+
+/* Storage idle threshold: 4 KiB per second. */
+#define HM_SM_STORAGE_IDLE 4096
+
+typedef struct
+{
+    pid_t pid;
+    char name[HM_SM_NAME];
+
+    int active;
+    int user_launched;
+    int has_window;
+    int fullscreen;
+    int malware_flagged;
+    int terminating;
+
+    unsigned long long start_ticks;
+    unsigned long long cpu_ticks;
+    unsigned long long io_bytes;
+
+    unsigned long memory_kb;
+
+    double cpu_percent;
+    double ram_percent;
+    double gpu_percent;
+    double storage_bytes_sec;
+
+    time_t inactive_since;
+    time_t termination_time;
+
+    struct timespec last_sample;
+
+} HM_SM_App;
+
+static HM_SM_App apps[HM_SM_MAX_APPS];
+static int app_count = 0;
+
+static int server_fd = -1;
+
+static unsigned long long previous_total_cpu = 0;
+static unsigned long total_ram_kb = 0;
+
+/* --------------------------------------------------
+   TIME
+-------------------------------------------------- */
+
+static double HM_SM_Time(void)
+{
+    struct timespec t;
+
+    clock_gettime(CLOCK_MONOTONIC, &t);
+
+    return (double)t.tv_sec +
+           (double)t.tv_nsec / 1000000000.0;
+}
+
+/* --------------------------------------------------
+   LOGGING
+-------------------------------------------------- */
+
+static void HM_SM_Log(const char *message)
+{
+    FILE *file = fopen(HM_SM_LOG, "a");
+
+    if (!file)
+        return;
+
+    time_t now = time(NULL);
+
+    fprintf(file, "[%ld] %s\n", (long)now, message);
+
+    fclose(file);
+}
+
+/* --------------------------------------------------
+   CPU
+-------------------------------------------------- */
+
+static unsigned long long HM_SM_TotalCPU(void)
+{
+    FILE *file = fopen("/proc/stat", "r");
+
+    if (!file)
+        return 0;
+
+    unsigned long long v[10] = {0};
+
+    int count = fscanf(
+        file,
+        "cpu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+        &v[0], &v[1], &v[2], &v[3], &v[4],
+        &v[5], &v[6], &v[7], &v[8], &v[9]
+    );
+
+    fclose(file);
+
+    if (count < 4)
+        return 0;
+
+    unsigned long long total = 0;
+
+    for (int i = 0; i < count; i++)
+        total += v[i];
+
+    return total;
+}
+
+/* --------------------------------------------------
+   RAM
+-------------------------------------------------- */
+
+static unsigned long HM_SM_TotalRAM(void)
+{
+    FILE *file = fopen("/proc/meminfo", "r");
+
+    if (!file)
+        return 0;
+
+    unsigned long total = 0;
+
+    fscanf(file, "MemTotal: %lu", &total);
+
+    fclose(file);
+
+    return total;
+}
+
+/* --------------------------------------------------
+   PROCESS INFORMATION
+
+   Reads:
+   /proc/PID/stat
+   /proc/PID/io
+-------------------------------------------------- */
+
+static int HM_SM_ReadProcess(
+    pid_t pid,
+    unsigned long long *cpu,
+    unsigned long long *start_ticks,
+    unsigned long *memory_kb
+)
+{
+    char path[PATH_MAX];
+    char buffer[8192];
+
+    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
+
+    FILE *file = fopen(path, "r");
+
+    if (!file)
+        return 0;
+
+    if (!fgets(buffer, sizeof(buffer), file))
+    {
+        fclose(file);
+        return 0;
+    }
+
+    fclose(file);
+
+    char *end = strrchr(buffer, ')');
+
+    if (!end)
+        return 0;
+
+    char *p = end + 2;
+
+    int field = 3;
+
+    unsigned long long utime = 0;
+    unsigned long long stime = 0;
+    unsigned long long start = 0;
+    long rss = 0;
+
+    while (*p && field <= 24)
+    {
+        char *next = strchr(p, ' ');
+
+        if (next)
+            *next = '\0';
+
+        if (field == 14)
+            utime = strtoull(p, NULL, 10);
+
+        if (field == 15)
+            stime = strtoull(p, NULL, 10);
+
+        if (field == 22)
+            start = strtoull(p, NULL, 10);
+
+        if (field == 24)
+            rss = strtol(p, NULL, 10);
+
+        if (!next)
+            break;
+
+        p = next + 1;
+        field++;
+    }
+
+    long page_size = sysconf(_SC_PAGESIZE);
+
+    if (page_size <= 0 || rss < 0)
+        return 0;
+
+    *cpu = utime + stime;
+    *start_ticks = start;
+
+    *memory_kb =
+        ((unsigned long)rss * (unsigned long)page_size) / 1024;
+
+    return 1;
+}
+
+/* --------------------------------------------------
+   STORAGE ACTIVITY
+
+   Uses process read_bytes + write_bytes.
+-------------------------------------------------- */
+
+static unsigned long long HM_SM_ReadIO(pid_t pid)
+{
+    char path[PATH_MAX];
+
+    snprintf(path, sizeof(path), "/proc/%d/io", pid);
+
+    FILE *file = fopen(path, "r");
+
+    if (!file)
+        return 0;
+
+    char line[256];
+
+    unsigned long long read_bytes = 0;
+    unsigned long long write_bytes = 0;
+
+    while (fgets(line, sizeof(line), file))
+    {
+        sscanf(line, "read_bytes: %llu", &read_bytes);
+        sscanf(line, "write_bytes: %llu", &write_bytes);
+    }
+
+    fclose(file);
+
+    return read_bytes + write_bytes;
+}
+
+/* --------------------------------------------------
+   APPLICATION LOOKUP
+-------------------------------------------------- */
+
+static HM_SM_App *HM_SM_Find(pid_t pid)
+{
+    for (int i = 0; i < app_count; i++)
+    {
+        if (apps[i].active && apps[i].pid == pid)
+            return &apps[i];
+    }
+
+    return NULL;
+}
+
+/* --------------------------------------------------
+   APPLICATION REGISTRATION
+-------------------------------------------------- */
+
+static int HM_SM_Register(
+    pid_t pid,
+    const char *name,
+    int user_launched
+)
+{
+    if (pid <= 0 || !name || !*name)
+        return 0;
+
+    if (strlen(name) >= HM_SM_NAME)
+        return 0;
+
+    if (HM_SM_Find(pid))
+        return 0;
+
+    if (app_count >= HM_SM_MAX_APPS)
+        return 0;
+
+    unsigned long long cpu;
+    unsigned long long start;
+    unsigned long memory;
+
+    if (!HM_SM_ReadProcess(pid, &cpu, &start, &memory))
+        return 0;
+
+    HM_SM_App *app = &apps[app_count++];
+
+    memset(app, 0, sizeof(*app));
+
+    app->pid = pid;
+    app->active = 1;
+    app->user_launched = user_launched;
+
+    app->cpu_ticks = cpu;
+    app->start_ticks = start;
+    app->memory_kb = memory;
+    app->io_bytes = HM_SM_ReadIO(pid);
+
+    snprintf(app->name, sizeof(app->name), "%s", name);
+
+    clock_gettime(CLOCK_MONOTONIC, &app->last_sample);
+
+    char message[HM_SM_MESSAGE];
+
+    snprintf(
+        message,
+        sizeof(message),
+        "%s launched application %s PID=%d",
+        user_launched ? "USER" : "SYSTEM",
+        name,
+        pid
+    );
+
+    HM_SM_Log(message);
+
+    return 1;
+}
+
+/* --------------------------------------------------
+   TERMINATION
+-------------------------------------------------- */
+
+static void HM_SM_Terminate(
+    HM_SM_App *app,
+    const char *reason,
+    int malware
+)
+{
+    if (!app || !app->active || app->terminating)
+        return;
+
+    char message[HM_SM_MESSAGE];
+
+    snprintf(
+        message,
+        sizeof(message),
+        "Closing %s PID=%d: %s",
+        app->name,
+        app->pid,
+        reason
+    );
+
+    HM_SM_Log(message);
+
+    if (malware)
+    {
+        app->malware_flagged = 1;
+
+        snprintf(
+            message,
+            sizeof(message),
+            "%s: May be malware.",
+            app->name
+        );
+
+        HM_SM_Log(message);
+    }
+
+    if (kill(app->pid, SIGTERM) == 0)
+    {
+        app->terminating = 1;
+        app->termination_time = time(NULL);
+    }
+    else if (errno == ESRCH)
+    {
+        app->active = 0;
+    }
+}
+
+/* --------------------------------------------------
+   USER CLOSE EVENT
+-------------------------------------------------- */
+
+static void HM_SM_UserClosed(pid_t pid)
+{
+    HM_SM_App *app = HM_SM_Find(pid);
+
+    if (!app)
+        return;
+
+    char message[HM_SM_MESSAGE];
+
+    snprintf(
+        message,
+        sizeof(message),
+        "USER CLOSED %s PID=%d",
+        app->name,
+        pid
+    );
+
+    HM_SM_Log(message);
+
+    app->active = 0;
+}
+
+/* --------------------------------------------------
+   DRIVER REPORTS
+
+   GPU <PID> <PERCENTAGE>
+   WINDOW <PID> <0 OR 1>
+   FULLSCREEN <PID> <0 OR 1>
+
+   These messages are supplied by the GPU driver
+   integration and H-UI respectively.
+-------------------------------------------------- */
+
+static void HM_SM_SetGPU(pid_t pid, double percentage)
+{
+    HM_SM_App *app = HM_SM_Find(pid);
+
+    if (!app || percentage < 0.0 || percentage > 100.0)
+        return;
+
+    app->gpu_percent = percentage;
+}
+
+static void HM_SM_SetWindow(pid_t pid, int value)
+{
+    HM_SM_App *app = HM_SM_Find(pid);
+
+    if (!app)
+        return;
+
+    app->has_window = value != 0;
+}
+
+static void HM_SM_SetFullscreen(pid_t pid, int value)
+{
+    HM_SM_App *app = HM_SM_Find(pid);
+
+    if (!app)
+        return;
+
+    app->fullscreen = value != 0;
+}
+
+/* --------------------------------------------------
+   RESOURCE MONITOR
+-------------------------------------------------- */
+
+static void HM_SM_CheckApp(HM_SM_App *app)
+{
+    if (!app || !app->active)
+        return;
+
+    unsigned long long cpu;
+    unsigned long long start;
+    unsigned long memory;
+
+    if (!HM_SM_ReadProcess(
+        app->pid,
+        &cpu,
+        &start,
+        &memory
+    ))
+    {
+        app->active = 0;
+        return;
+    }
+
+    /* Protect against PID reuse. */
+
+    if (start != app->start_ticks)
+    {
+        app->active = 0;
+        return;
+    }
+
+    if (app->terminating)
+    {
+        if (time(NULL) - app->termination_time >= 3)
+        {
+            if (kill(app->pid, 0) == 0)
+                kill(app->pid, SIGKILL);
+
+            app->active = 0;
+        }
+
+        return;
+    }
+
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+
+    double elapsed =
+        (now.tv_sec - app->last_sample.tv_sec) +
+        (now.tv_nsec - app->last_sample.tv_nsec) / 1e9;
+
+    if (elapsed <= 0.0)
+        return;
+
+    unsigned long long total_cpu = HM_SM_TotalCPU();
+
+    if (total_cpu > previous_total_cpu &&
+        cpu >= app->cpu_ticks)
+    {
+        unsigned long long app_delta = cpu - app->cpu_ticks;
+        unsigned long long total_delta =
+            total_cpu - previous_total_cpu;
+
+        app->cpu_percent =
+            100.0 * (double)app_delta / (double)total_delta;
+    }
+
+    app->memory_kb = memory;
+
+    app->ram_percent = total_ram_kb > 0
+        ? 100.0 * (double)memory / (double)total_ram_kb
+        : 0.0;
+
+    unsigned long long io = HM_SM_ReadIO(app->pid);
+
+    if (io >= app->io_bytes)
+    {
+        app->storage_bytes_sec =
+            (double)(io - app->io_bytes) / elapsed;
+    }
+
+    app->cpu_ticks = cpu;
+    app->io_bytes = io;
+    app->last_sample = now;
+
+    if (app->cpu_percent >= HM_SM_CPU_LIMIT)
+    {
+        HM_SM_Terminate(
+            app,
+            "99% or greater of total CPU capacity.",
+            1
+        );
+
+        return;
+    }
+
+    if (
+        app->gpu_percent >= HM_SM_GPU_LIMIT &&
+        !app->has_window &&
+        !app->fullscreen
+    )
+    {
+        HM_SM_Terminate(
+            app,
+            "99.5% or greater GPU usage without a window.",
+            1
+        );
+
+        return;
+    }
+
+    int inactive =
+        app->cpu_percent <= HM_SM_RESOURCE_LIMIT &&
+        app->ram_percent <= HM_SM_RAM_LIMIT &&
+        app->storage_bytes_sec <= HM_SM_STORAGE_IDLE &&
+        app->gpu_percent <= HM_SM_RESOURCE_LIMIT;
+
+    if (inactive)
+    {
+        if (app->inactive_since == 0)
+            app->inactive_since = time(NULL);
+
+        if (
+            time(NULL) - app->inactive_since >=
+            HM_SM_INACTIVE_TIME
+        )
+        {
+            HM_SM_Terminate(
+                app,
+                "Inactive for 30 seconds.",
+                0
+            );
+        }
+    }
+    else
+    {
+        app->inactive_since = 0;
+    }
+}
+
+/* --------------------------------------------------
+   MONITOR ALL APPLICATIONS
+-------------------------------------------------- */
+
+static void HM_SM_Monitor(void)
+{
+    for (int i = 0; i < app_count; i++)
+        HM_SM_CheckApp(&apps[i]);
+
+    previous_total_cpu = HM_SM_TotalCPU();
+}
+
+/* --------------------------------------------------
+   REQUEST HANDLER
+-------------------------------------------------- */
+
+static void HM_SM_Handle(int client)
+{
+    char request[HM_SM_MESSAGE];
+    char name[HM_SM_NAME] = {0};
+    char command[32] = {0};
+
+    int pid = 0;
+    int value = 0;
+    double percentage = 0.0;
+
+    ssize_t n = read(client, request, sizeof(request) - 1);
+
+    if (n <= 0)
+        return;
+
+    request[n] = '\0';
+
+    if (sscanf(
+        request,
+        "REGISTER %d %d %127s",
+        &pid,
+        &value,
+        name
+    ) == 3)
+    {
+        dprintf(
+            client,
+            "%s\n",
+            HM_SM_Register(pid, name, value) ? "OK" : "ERROR"
+        );
+    }
+    else if (sscanf(request, "USER_CLOSE %d", &pid) == 1)
+    {
+        HM_SM_UserClosed(pid);
+        dprintf(client, "OK\n");
+    }
+    else if (
+        sscanf(request, "GPU %d %lf", &pid, &percentage) == 2
+    )
+    {
+        HM_SM_SetGPU(pid, percentage);
+        dprintf(client, "OK\n");
+    }
+    else if (
+        sscanf(request, "WINDOW %d %d", &pid, &value) == 2
+    )
+    {
+        HM_SM_SetWindow(pid, value);
+        dprintf(client, "OK\n");
+    }
+    else if (
+        sscanf(request, "FULLSCREEN %d %d", &pid, &value) == 2
+    )
+    {
+        HM_SM_SetFullscreen(pid, value);
+        dprintf(client, "OK\n");
+    }
+    else if (sscanf(request, "%31s", command) == 1 &&
+             strcmp(command, "STATUS") == 0)
+    {
+        int running = 0;
+
+        for (int i = 0; i < app_count; i++)
+            if (apps[i].active)
+                running++;
+
+        dprintf(client, "RUNNING %d\n", running);
+    }
+    else
+    {
+        dprintf(client, "UNKNOWN REQUEST\n");
+    }
+}
+
+/* --------------------------------------------------
+   SOCKET
+-------------------------------------------------- */
+
+static int HM_SM_Start(void)
+{
+    struct sockaddr_un address;
+
+    server_fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+    if (server_fd < 0)
+        return 0;
+
+    memset(&address, 0, sizeof(address));
+
+    address.sun_family = AF_UNIX;
+
+    snprintf(
+        address.sun_path,
+        sizeof(address.sun_path),
+        "%s",
+        HM_SM_SOCKET
+    );
+
+    unlink(HM_SM_SOCKET);
+
+    if (bind(
+        server_fd,
+        (struct sockaddr *)&address,
+        sizeof(address)
+    ) < 0)
+        return 0;
+
+    chmod(HM_SM_SOCKET, 0600);
+
+    if (listen(server_fd, 32) < 0)
+        return 0;
+
+    return 1;
+}
+
+/* --------------------------------------------------
+   MAIN
+-------------------------------------------------- */
+
+int main(void)
+{
+    if (mkdir("/con", 0755) < 0 && errno != EEXIST)
+        return 1;
+
+    signal(SIGPIPE, SIG_IGN);
+
+    total_ram_kb = HM_SM_TotalRAM();
+    previous_total_cpu = HM_SM_TotalCPU();
+
+    HM_SM_Log("SYS MAG STARTING.");
+
+    if (!HM_SM_Start())
+    {
+        HM_SM_Log("SYS MAG SOCKET START FAILED.");
+        return 1;
+    }
+
+    HM_SM_Log("SYS MAG READY.");
+
+    printf("SYS MAG: READY.\n");
+
+    struct pollfd socket_poll;
+
+    socket_poll.fd = server_fd;
+    socket_poll.events = POLLIN;
+
+    while (1)
+    {
+        HM_SM_Monitor();
+
+        socket_poll.revents = 0;
+
+        int result = poll(&socket_poll, 1, 1000);
+
+        if (result < 0)
+        {
+            if (errno == EINTR)
+                continue;
+
+            HM_SM_Log("SOCKET POLL ERROR.");
+            continue;
+        }
+
+        if (result > 0 && (socket_poll.revents & POLLIN))
+        {
+            int client = accept4(
+                server_fd,
+                NULL,
+                NULL,
+                SOCK_CLOEXEC
+            );
+
+            if (client >= 0)
+            {
+                HM_SM_Handle(client);
+                close(client);
+            }
+        }
+    }
+
+    return 0;
+}
+
