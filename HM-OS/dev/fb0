@@ -1,1 +1,251 @@
 
+/*
+ * HM-OS Framebuffer
+ * HM-fb0
+ *
+ * Initial implementation:
+ * - Creates framebuffer memory.
+ * - Supports 32-bit XRGB pixels.
+ * - Supports CPU drawing operations.
+ * - Provides framebuffer read/write operations.
+ *
+ * GPU acceleration will be connected through
+ * the actual GPU driver's interface later.
+ */
+
+#include <linux/module.h>
+#include <linux/kernel.h>
+#include <linux/fb.h>
+#include <linux/vmalloc.h>
+#include <linux/platform_device.h>
+#include <linux/string.h>
+#include <linux/errno.h>
+
+#define HM_FB_WIDTH  800
+#define HM_FB_HEIGHT 600
+#define HM_FB_BPP    32
+
+#define HM_FB_SIZE \
+    (HM_FB_WIDTH * HM_FB_HEIGHT * (HM_FB_BPP / 8))
+
+struct hm_fb_private
+{
+    u8 *pixels;
+    u32 pseudo_palette[16];
+};
+
+static struct fb_info *hm_fb_info;
+static struct platform_device *hm_fb_device;
+
+
+/* Check framebuffer settings */
+
+static int hm_fb_check_var(
+    struct fb_var_screeninfo *var,
+    struct fb_info *info)
+{
+    if (var->bits_per_pixel != HM_FB_BPP)
+        return -EINVAL;
+
+    var->xres = HM_FB_WIDTH;
+    var->yres = HM_FB_HEIGHT;
+
+    var->xres_virtual = HM_FB_WIDTH;
+    var->yres_virtual = HM_FB_HEIGHT;
+
+    var->red.offset = 16;
+    var->red.length = 8;
+
+    var->green.offset = 8;
+    var->green.length = 8;
+
+    var->blue.offset = 0;
+    var->blue.length = 8;
+
+    var->transp.offset = 24;
+    var->transp.length = 8;
+
+    return 0;
+}
+
+
+/* Configure framebuffer */
+
+static int hm_fb_set_par(struct fb_info *info)
+{
+    info->fix.line_length = HM_FB_WIDTH * 4;
+
+    return 0;
+}
+
+
+/* Set a color */
+
+static int hm_fb_setcolreg(
+    unsigned int regno,
+    unsigned int red,
+    unsigned int green,
+    unsigned int blue,
+    unsigned int transp,
+    struct fb_info *info)
+{
+    struct hm_fb_private *fb = info->par;
+
+    if (regno >= 16)
+        return -EINVAL;
+
+    fb->pseudo_palette[regno] =
+        ((red & 0xff00) << 8) |
+        (green & 0xff00) |
+        ((blue & 0xff00) >> 8);
+
+    return 0;
+}
+
+
+/* Framebuffer operations */
+
+static const struct fb_ops hm_fb_ops =
+{
+    .owner        = THIS_MODULE,
+
+    .fb_read      = fb_sys_read,
+    .fb_write     = fb_sys_write,
+
+    .fb_check_var = hm_fb_check_var,
+    .fb_set_par   = hm_fb_set_par,
+    .fb_setcolreg = hm_fb_setcolreg,
+
+    .fb_fillrect  = sys_fillrect,
+    .fb_copyarea  = sys_copyarea,
+    .fb_imageblit = sys_imageblit
+};
+
+
+/* Start HM-fb0 */
+
+static int __init hm_fb_init(void)
+{
+    struct fb_info *info;
+    struct hm_fb_private *fb;
+    int result;
+
+    pr_info("HM-fb0: Starting framebuffer...\n");
+
+    hm_fb_device = platform_device_register_simple(
+        "hm-fb0", -1, NULL, 0
+    );
+
+    if (IS_ERR(hm_fb_device))
+        return PTR_ERR(hm_fb_device);
+
+    info = framebuffer_alloc(
+        sizeof(struct hm_fb_private),
+        &hm_fb_device->dev
+    );
+
+    if (!info)
+    {
+        platform_device_unregister(hm_fb_device);
+        return -ENOMEM;
+    }
+
+    fb = info->par;
+
+    fb->pixels = vzalloc(HM_FB_SIZE);
+
+    if (!fb->pixels)
+    {
+        framebuffer_release(info);
+        platform_device_unregister(hm_fb_device);
+        return -ENOMEM;
+    }
+
+    memset(fb->pixels, 0, HM_FB_SIZE);
+
+    info->screen_base = (char __iomem *)fb->pixels;
+    info->screen_size = HM_FB_SIZE;
+
+    info->fbops = &hm_fb_ops;
+    info->pseudo_palette = fb->pseudo_palette;
+    info->flags = FBINFO_DEFAULT;
+
+    strscpy(info->fix.id, "HM-fb0", sizeof(info->fix.id));
+
+    info->fix.type = FB_TYPE_PACKED_PIXELS;
+    info->fix.visual = FB_VISUAL_TRUECOLOR;
+    info->fix.line_length = HM_FB_WIDTH * 4;
+    info->fix.smem_len = HM_FB_SIZE;
+    info->fix.accel = FB_ACCEL_NONE;
+
+    info->var.xres = HM_FB_WIDTH;
+    info->var.yres = HM_FB_HEIGHT;
+
+    info->var.xres_virtual = HM_FB_WIDTH;
+    info->var.yres_virtual = HM_FB_HEIGHT;
+
+    info->var.bits_per_pixel = HM_FB_BPP;
+    info->var.activate = FB_ACTIVATE_NOW;
+    info->var.vmode = FB_VMODE_NONINTERLACED;
+
+    info->var.red.offset = 16;
+    info->var.red.length = 8;
+
+    info->var.green.offset = 8;
+    info->var.green.length = 8;
+
+    info->var.blue.offset = 0;
+    info->var.blue.length = 8;
+
+    info->var.transp.offset = 24;
+    info->var.transp.length = 8;
+
+    result = register_framebuffer(info);
+
+    if (result < 0)
+    {
+        vfree(fb->pixels);
+        framebuffer_release(info);
+        platform_device_unregister(hm_fb_device);
+
+        pr_err("HM-fb0: Registration failed: %d\n", result);
+        return result;
+    }
+
+    hm_fb_info = info;
+
+    pr_info("HM-fb0: Framebuffer registered!\n");
+
+    return 0;
+}
+
+
+/* Stop HM-fb0 */
+
+static void __exit hm_fb_exit(void)
+{
+    struct hm_fb_private *fb;
+
+    if (!hm_fb_info)
+        return;
+
+    fb = hm_fb_info->par;
+
+    unregister_framebuffer(hm_fb_info);
+
+    vfree(fb->pixels);
+
+    framebuffer_release(hm_fb_info);
+
+    platform_device_unregister(hm_fb_device);
+
+    pr_info("HM-fb0: Stopped.\n");
+}
+
+module_init(hm_fb_init);
+module_exit(hm_fb_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("HM-OS");
+MODULE_DESCRIPTION("HM-OS Framebuffer");
+
