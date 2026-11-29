@@ -1770,7 +1770,13 @@ static noinline void __init kernel_init_freeable(void)
 	 *
 	 * rootfs is available now, try loading the public keys
 	 * and default modules
-	 */
+	 *
 
 	integrity_load_keys();
+	*Okay, Now we just need to load HM-OS init.
+		ret = run_init_process("/HM-OS/HM-OS/Init");
+if (!ret)
+    return 0;
+
+panic("FAILED TO RUN HM-OS INIT. This is a critical part of the system. you may need to use recovery tools. there isnt an 100% chance you will make your device work again. (error %d).", ret);
 }
