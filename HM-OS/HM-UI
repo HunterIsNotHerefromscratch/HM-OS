@@ -1,0 +1,226 @@
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+
+#include "H-UI.h"
+
+/* Display configuration */
+#define HUI_SCREEN_WIDTH  800
+#define HUI_SCREEN_HEIGHT 600
+
+/* H-UI state */
+static HUI_Platform current_platform;
+static int initialized = 0;
+static HUI_WindowID next_window = 1;
+
+/* Graphics backend: software framebuffer */
+static uint32_t *framebuffer = NULL;
+
+
+/* Initialize H-UI */
+HUI_Result HUI_Init(HUI_Platform platform)
+{
+    if (platform != HUI_DESKTOP &&
+        platform != HUI_MOBILE)
+        return HUI_ERROR;
+
+    if (initialized)
+        return HUI_ERROR;
+
+    framebuffer = calloc(
+        HUI_SCREEN_WIDTH * HUI_SCREEN_HEIGHT,
+        sizeof(uint32_t)
+    );
+
+    if (framebuffer == NULL)
+        return HUI_ERROR;
+
+    current_platform = platform;
+    initialized = 1;
+
+    return HUI_OK;
+}
+
+
+/* Internal pixel drawing function */
+static void HUI_PutPixel(int x, int y)
+{
+    if (x < 0 || y < 0 ||
+        x >= HUI_SCREEN_WIDTH ||
+        y >= HUI_SCREEN_HEIGHT)
+        return;
+
+    framebuffer[
+        y * HUI_SCREEN_WIDTH + x
+    ] = 0xFFFFFFFF;
+}
+
+
+/* Draw rectangle */
+static HUI_Result HUI_Backend_DrawRectangle(
+    int x, int y,
+    int width, int height)
+{
+    if (width <= 0 || height <= 0)
+        return HUI_ERROR;
+
+    for (int py = y; py < y + height; py++)
+    {
+        for (int px = x; px < x + width; px++)
+        {
+            HUI_PutPixel(px, py);
+        }
+    }
+
+    return HUI_OK;
+}
+
+
+/* Draw circle */
+static HUI_Result HUI_Backend_DrawCircle(
+    int x, int y,
+    int width, int height)
+{
+    if (width <= 0 || height <= 0)
+        return HUI_ERROR;
+
+    int rx = width / 2;
+    int ry = height / 2;
+
+    if (rx == 0 || ry == 0)
+        return HUI_ERROR;
+
+    for (int py = y; py < y + height; py++)
+    {
+        for (int px = x; px < x + width; px++)
+        {
+            int dx = px - (x + rx);
+            int dy = py - (y + ry);
+
+            if ((long long)dx * dx * ry * ry +
+                (long long)dy * dy * rx * rx <=
+                (long long)rx * rx * ry * ry)
+            {
+                HUI_PutPixel(px, py);
+            }
+        }
+    }
+
+    return HUI_OK;
+}
+
+
+/* Draw line */
+static HUI_Result HUI_Backend_DrawLine(
+    int x1, int y1,
+    int x2, int y2)
+{
+    int dx = abs(x2 - x1);
+    int sx = x1 < x2 ? 1 : -1;
+
+    int dy = -abs(y2 - y1);
+    int sy = y1 < y2 ? 1 : -1;
+
+    int error = dx + dy;
+
+    while (1)
+    {
+        HUI_PutPixel(x1, y1);
+
+        if (x1 == x2 && y1 == y2)
+            break;
+
+        int e2 = 2 * error;
+
+        if (e2 >= dy)
+        {
+            error += dy;
+            x1 += sx;
+        }
+
+        if (e2 <= dx)
+        {
+            error += dx;
+            y1 += sy;
+        }
+    }
+
+    return HUI_OK;
+}
+
+
+/* Public shape API */
+HUI_Result HUI_DrawShape(
+    HUI_Shape shape,
+    int x, int y,
+    int width, int height)
+{
+    if (!initialized)
+        return HUI_NOT_INITIALIZED;
+
+    if (shape == HUI_RECTANGLE)
+        return HUI_Backend_DrawRectangle(
+            x, y, width, height
+        );
+
+    if (shape == HUI_CIRCLE)
+        return HUI_Backend_DrawCircle(
+            x, y, width, height
+        );
+
+    return HUI_ERROR;
+}
+
+
+/* Public line API */
+HUI_Result HUI_DrawLine(
+    int x1, int y1,
+    int x2, int y2)
+{
+    if (!initialized)
+        return HUI_NOT_INITIALIZED;
+
+    return HUI_Backend_DrawLine(
+        x1, y1, x2, y2
+    );
+}
+
+
+/* Desktop window API */
+HUI_Result HUI_CreateWindow(
+    const char *title,
+    int width, int height,
+    HUI_WindowID *window)
+{
+    if (!initialized)
+        return HUI_NOT_INITIALIZED;
+
+    if (current_platform != HUI_DESKTOP)
+        return HUI_UNSUPPORTED;
+
+    if (title == NULL || window == NULL ||
+        width <= 0 || height <= 0)
+        return HUI_ERROR;
+
+    *window = next_window++;
+
+    /* Actual window management is not implemented yet. */
+
+    return HUI_OK;
+}
+
+
+/* Mobile fullscreen API */
+HUI_Result HUI_RequestFullscreen(void)
+{
+    if (!initialized)
+        return HUI_NOT_INITIALIZED;
+
+    if (current_platform != HUI_MOBILE)
+        return HUI_UNSUPPORTED;
+
+    /* Actual display integration is not implemented yet. */
+
+    return HUI_OK;
+}
