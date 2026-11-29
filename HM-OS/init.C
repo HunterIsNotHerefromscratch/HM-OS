@@ -12,7 +12,7 @@ int main(void)
 
     if (ret != 0)
     {
-        panic("HM-BOOT CAN NOT START! This probably is due to a boot problem. you may need to use 3rd party websites (what is not recommended) To Fix this. if you cant fix this, we are so sorry for a brick.\n");
+        fprint("HM-BOOT CAN NOT START! This probably is due to a boot problem. you may need to use 3rd party websites (what is not recommended) To Fix this. if you cant fix this, we are so sorry for a brick.\n");
         return 1;
     }
 
