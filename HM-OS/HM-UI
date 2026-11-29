@@ -6,8 +6,12 @@
 #include "H-UI.h"
 
 /* Display configuration */
-#define HUI_SCREEN_WIDTH  800
-#define HUI_SCREEN_HEIGHT 600
+typedef struct
+{
+    unsigned int width;
+    unsigned int height;
+    unsigned int refresh_rate;
+} HUI_DisplayInfo;
 
 /* H-UI state */
 static HUI_Platform current_platform;
