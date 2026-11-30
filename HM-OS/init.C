@@ -161,7 +161,7 @@ int setup_configuration_directory(void)
     if (!S_ISDIR(info.st_mode))
     {
         fprintf(stderr,
-            "HM-INIT: /con exists but is not a directory!\n");
+            "HM-INIT: /con exists but is not a directory! please report this as a bug.\n");
 
         return -1;
     }
