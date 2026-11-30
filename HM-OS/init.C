@@ -1,4 +1,4 @@
-*This part of the OS is licnessed under the MIT license. learn more at https://mit-license.org/
+//This part of the OS is licnessed under the MIT license. learn more at https://mit-license.org/
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
