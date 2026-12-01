@@ -1,41 +1,39 @@
 
-#include <stdio.h>
-#include <stdint.h>
-#include <stdlib.h>
-#include <string.h>
-#include <limits.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <sys/ioctl.h>
-#include <sys/mman.h>
-#include <linux/fb.h>
-
 /*
  * HM-UI
  * HM-OS Graphical API
  *
- * Design philosophy:
- *  - iOS: Clean, simple, rounded interface.
- *  - Android: Freedom and customization.
- *  - Windows: Readable, helpful errors.
- *  - macOS: Floating application dock.
+ * Linux kernel: 7.4-RC3
+ *
+ * DESIGN PHILOSOPHY:
+ * Android: Freedom and customization.
+ * iOS: Simple, clean interface.
+ * Windows: Readable errors.
+ * macOS: Floating application dock.
  *
  * Single-file implementation.
- * Rendering: CPU framebuffer.
+ * CPU framebuffer renderer.
+ * FreeType font rendering.
  */
 
+ // Licenced under MIT license 
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <errno.h>
+#include <math.h>
+
 #include <fcntl.h>
 #include <unistd.h>
-#include <errno.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
-#include <sys/types.h>
 #include <linux/fb.h>
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_SYNTHESIS_H
 
 /* =========================================================
    CONFIGURATION
@@ -44,12 +42,15 @@
 #define HUI_FRAMEBUFFER_PATH "/HM-OS/dev/fb0"
 #define HUI_CONFIG_PATH "/con/hm-os.conf"
 
+#define HUI_FONT_PATH "/HM-OS/fonts/DejaVuSans.ttf"
+#define HUI_FONT_FALLBACK "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+
 #define HUI_MAX_WINDOWS 64
 #define HUI_MAX_DOCK_ITEMS 12
 #define HUI_MAX_TEXT 256
-#define HUI_MAX_ERROR_TEXT 256
+#define HUI_MAX_ERROR_TEXT 512
 
-#define HUI_TITLEBAR_HEIGHT 32
+#define HUI_TITLEBAR_HEIGHT 38
 #define HUI_WINDOW_MIN_WIDTH 100
 #define HUI_WINDOW_MIN_HEIGHT 70
 
@@ -57,6 +58,9 @@
 #define HUI_DOCK_ITEM_SIZE 42
 #define HUI_DOCK_GAP 9
 #define HUI_DOCK_PADDING 12
+
+#define HUI_DEFAULT_FONT_SIZE 16
+#define HUI_MAX_FONT_SIZE 256
 
 /* =========================================================
    RESULT CODES
@@ -71,7 +75,8 @@ typedef enum
     HUI_INVALID_ARGUMENT = -4,
     HUI_OUT_OF_MEMORY = -5,
     HUI_NOT_FOUND = -6,
-    HUI_ALREADY_EXISTS = -7
+    HUI_ALREADY_EXISTS = -7,
+    HUI_FONT_ERROR = -8
 } HUI_Result;
 
 /* =========================================================
@@ -89,19 +94,19 @@ typedef enum
    GRAPHICS TYPES
    ========================================================= */
 
-typedef enum
-{
-    HUI_RECTANGLE = 0,
-    HUI_CIRCLE = 1,
-    HUI_ELLIPSE = 2
-} HUI_Shape;
-
 typedef struct
 {
     uint8_t red;
     uint8_t green;
     uint8_t blue;
 } HUI_Color;
+
+typedef enum
+{
+    HUI_RECTANGLE = 0,
+    HUI_CIRCLE = 1,
+    HUI_ELLIPSE = 2
+} HUI_Shape;
 
 typedef struct
 {
@@ -120,28 +125,41 @@ typedef struct
     HUI_Color background;
     HUI_Color surface;
     HUI_Color surface_secondary;
+
     HUI_Color text;
     HUI_Color secondary_text;
+
     HUI_Color accent;
     HUI_Color border;
+
     HUI_Color error;
     HUI_Color success;
 
     int corner_radius;
+
 } HUI_Theme;
 
 static HUI_Theme hui_theme =
 {
-    { 24, 26, 32 },       /* Background */
-    { 38, 41, 49 },       /* Surface */
-    { 52, 56, 66 },       /* Secondary surface */
-    { 245, 246, 250 },    /* Text */
-    { 175, 180, 192 },    /* Secondary text */
-    { 80, 145, 245 },     /* Accent */
-    { 75, 80, 92 },       /* Border */
-    { 220, 65, 70 },      /* Error */
-    { 65, 190, 120 },     /* Success */
-    10
+    { 24, 26, 32 },
+    { 38, 41, 49 },
+    { 52, 56, 66 },
+
+    { 245, 246, 250 },
+    { 175, 180, 192 },
+
+    { 80, 145, 245 },
+    { 75, 80, 92 },
+
+    { 220, 65, 70 },
+    { 65, 190, 120 },
+
+    12
+};
+
+static HUI_Color current_color =
+{
+    255, 255, 255
 };
 
 /* =========================================================
@@ -149,6 +167,7 @@ static HUI_Theme hui_theme =
    ========================================================= */
 
 static int fb_fd = -1;
+
 static uint8_t *fb = NULL;
 static size_t fb_size = 0;
 
@@ -156,9 +175,18 @@ static struct fb_fix_screeninfo fb_fix;
 static struct fb_var_screeninfo fb_var;
 
 static int initialized = 0;
-static HUI_Platform hui_platform = HUI_PLATFORM_AUTO;
 
-static HUI_Color current_color = { 255, 255, 255 };
+static HUI_Platform hui_platform =
+    HUI_PLATFORM_AUTO;
+
+/* =========================================================
+   FONT SYSTEM
+   ========================================================= */
+
+static FT_Library hui_ft_library = NULL;
+static FT_Face hui_ft_face = NULL;
+
+static int hui_font_initialized = 0;
 
 /* =========================================================
    WINDOW SYSTEM
@@ -172,6 +200,7 @@ typedef struct
 
     int x;
     int y;
+
     int width;
     int height;
 
@@ -182,9 +211,10 @@ typedef struct
 } HUI_Window;
 
 static HUI_Window windows[HUI_MAX_WINDOWS];
-static int window_order[HUI_MAX_WINDOWS];
 
+static int window_order[HUI_MAX_WINDOWS];
 static int window_count = 0;
+
 static int next_window_id = 1;
 
 static int focused_window = -1;
@@ -221,10 +251,11 @@ static int dock_y_offset = 0;
    ========================================================= */
 
 static int fullscreen_active = 0;
+
 static char fullscreen_app[HUI_MAX_TEXT];
 
 /* =========================================================
-   ERROR SYSTEM
+   READABLE ERROR SYSTEM
    ========================================================= */
 
 static int error_visible = 0;
@@ -274,7 +305,11 @@ static HUI_Color HUI_ColorMake(
     uint8_t green,
     uint8_t blue)
 {
-    HUI_Color color = { red, green, blue };
+    HUI_Color color =
+    {
+        red, green, blue
+    };
+
     return color;
 }
 
@@ -301,7 +336,9 @@ HUI_Result HUI_SetAccentColor(
     uint8_t green,
     uint8_t blue)
 {
-    hui_theme.accent = HUI_ColorMake(red, green, blue);
+    hui_theme.accent =
+        HUI_ColorMake(red, green, blue);
+
     return HUI_OK;
 }
 
@@ -320,7 +357,9 @@ HUI_Result HUI_SetColor(
     uint8_t green,
     uint8_t blue)
 {
-    current_color = HUI_ColorMake(red, green, blue);
+    current_color =
+        HUI_ColorMake(red, green, blue);
+
     return HUI_OK;
 }
 
@@ -349,14 +388,6 @@ static HUI_Platform HUI_ReadPlatform(void)
         {
             result = HUI_PLATFORM_MOBILE;
         }
-        else if (strncmp(line, "HM_OS_DESKTOP=1", 15) == 0)
-        {
-            result = HUI_PLATFORM_DESKTOP;
-        }
-        else if (strncmp(line, "HM_OS_MOBILE=1", 14) == 0)
-        {
-            result = HUI_PLATFORM_MOBILE;
-        }
     }
 
     fclose(file);
@@ -377,16 +408,13 @@ static uint32_t HUI_PackChannel(
     uint8_t value,
     struct fb_bitfield field)
 {
-    if (!field.length || field.length > 32 ||
-        field.offset + field.length > fb_var.bits_per_pixel)
+    if (!field.length ||
+        field.length > 16 ||
+        field.offset + field.length > 32)
         return 0;
 
-    uint64_t maximum;
-
-    if (field.length == 32)
-        maximum = UINT32_MAX;
-    else
-        maximum = ((uint64_t)1 << field.length) - 1;
+    uint64_t maximum =
+        ((uint64_t)1 << field.length) - 1;
 
     uint64_t scaled =
         ((uint64_t)value * maximum + 127) / 255;
@@ -403,7 +431,53 @@ static uint32_t HUI_MakePixel(HUI_Color color)
     pixel |= HUI_PackChannel(color.blue, fb_var.blue);
 
     if (fb_var.transp.length)
-        pixel |= HUI_PackChannel(255, fb_var.transp);
+    {
+        pixel |= HUI_PackChannel(
+            255,
+            fb_var.transp
+        );
+    }
+
+    return pixel;
+}
+
+static uint8_t HUI_UnpackChannel(
+    uint32_t pixel,
+    struct fb_bitfield field)
+{
+    if (!field.length || field.length > 16)
+        return 0;
+
+    uint32_t maximum =
+        ((uint32_t)1 << field.length) - 1;
+
+    uint32_t value =
+        (pixel >> field.offset) & maximum;
+
+    return (uint8_t)(
+        (value * 255 + maximum / 2) / maximum
+    );
+}
+
+static uint32_t HUI_ReadPackedPixel(
+    int x,
+    int y)
+{
+    unsigned int bytes =
+        fb_var.bits_per_pixel / 8;
+
+    uint64_t offset =
+        (uint64_t)(y + fb_var.yoffset) *
+        fb_fix.line_length +
+        (uint64_t)(x + fb_var.xoffset) * bytes;
+
+    if (offset + bytes > fb_size)
+        return 0;
+
+    uint32_t pixel = 0;
+
+    for (unsigned int i = 0; i < bytes; i++)
+        pixel |= (uint32_t)fb[offset + i] << (i * 8);
 
     return pixel;
 }
@@ -412,7 +486,10 @@ static uint32_t HUI_MakePixel(HUI_Color color)
    PIXEL DRAWING
    ========================================================= */
 
-static void HUI_PutPixel(int x, int y)
+static void HUI_WritePixel(
+    int x,
+    int y,
+    HUI_Color color)
 {
     if (!HUI_IsReady())
         return;
@@ -422,25 +499,832 @@ static void HUI_PutPixel(int x, int y)
         (uint32_t)y >= fb_var.yres)
         return;
 
-    unsigned int bytes = fb_var.bits_per_pixel / 8;
+    unsigned int bytes =
+        fb_var.bits_per_pixel / 8;
 
     uint64_t offset =
-        (uint64_t)(y + fb_var.yoffset) * fb_fix.line_length +
+        (uint64_t)(y + fb_var.yoffset) *
+        fb_fix.line_length +
         (uint64_t)(x + fb_var.xoffset) * bytes;
 
     if (offset + bytes > fb_size)
         return;
 
-    uint32_t pixel = HUI_MakePixel(current_color);
+    uint32_t pixel = HUI_MakePixel(color);
 
     for (unsigned int i = 0; i < bytes; i++)
     {
-        fb[offset + i] = (uint8_t)(pixel >> (i * 8));
+        fb[offset + i] =
+            (uint8_t)(pixel >> (i * 8));
     }
 }
 
+static void HUI_PutPixel(int x, int y)
+{
+    HUI_WritePixel(x, y, current_color);
+}
+
 /* =========================================================
-   BASIC RECTANGLE
+   ALPHA BLENDING
+   Used by smooth font rendering.
+   ========================================================= */
+
+static void HUI_BlendPixel(
+    int x,
+    int y,
+    HUI_Color foreground,
+    uint8_t alpha)
+{
+    if (!alpha)
+        return;
+
+    if (alpha == 255)
+    {
+        HUI_WritePixel(x, y, foreground);
+        return;
+    }
+
+    if (!HUI_IsReady() ||
+        x < 0 || y < 0 ||
+        (uint32_t)x >= fb_var.xres ||
+        (uint32_t)y >= fb_var.yres)
+        return;
+
+    uint32_t old_pixel =
+        HUI_ReadPackedPixel(x, y);
+
+    HUI_Color background =
+    {
+        HUI_UnpackChannel(old_pixel, fb_var.red),
+        HUI_UnpackChannel(old_pixel, fb_var.green),
+        HUI_UnpackChannel(old_pixel, fb_var.blue)
+    };
+
+    HUI_Color result;
+
+    result.red = (
+        foreground.red * alpha +
+        background.red * (255 - alpha)
+    ) / 255;
+
+    result.green = (
+        foreground.green * alpha +
+        background.green * (255 - alpha)
+    ) / 255;
+
+    result.blue = (
+        foreground.blue * alpha +
+        background.blue * (255 - alpha)
+    ) / 255;
+
+    HUI_WritePixel(x, y, result);
+}
+
+/* =========================================================
+   FONT INITIALIZATION
+   ========================================================= */
+
+static HUI_Result HUI_FontInit(void)
+{
+    if (hui_font_initialized)
+        return HUI_OK;
+
+    if (FT_Init_FreeType(&hui_ft_library))
+    {
+        fprintf(stderr,
+            "HM-UI ERROR: FreeType could not initialize.\n"
+            "SOLUTION: Check that FreeType is installed.\n");
+
+        return HUI_FONT_ERROR;
+    }
+
+    if (FT_New_Face(
+        hui_ft_library,
+        HUI_FONT_PATH,
+        0,
+        &hui_ft_face))
+    {
+        if (FT_New_Face(
+            hui_ft_library,
+            HUI_FONT_FALLBACK,
+            0,
+            &hui_ft_face))
+        {
+            fprintf(stderr,
+                "HM-UI ERROR: DejaVu Sans could not be loaded.\n"
+                "TRIED: %s\n"
+                "ALSO TRIED: %s\n"
+                "SOLUTION: Install DejaVu Sans at one of these paths.\n",
+                HUI_FONT_PATH,
+                HUI_FONT_FALLBACK);
+
+            FT_Done_FreeType(hui_ft_library);
+
+            hui_ft_library = NULL;
+
+            return HUI_FONT_ERROR;
+        }
+    }
+
+    hui_font_initialized = 1;
+
+    printf("HM-UI: DejaVu Sans loaded.\n");
+
+    return HUI_OK;
+}
+
+static void HUI_FontShutdown(void)
+{
+    if (hui_ft_face)
+    {
+        FT_Done_Face(hui_ft_face);
+        hui_ft_face = NULL;
+    }
+
+    if (hui_ft_library)
+    {
+        FT_Done_FreeType(hui_ft_library);
+        hui_ft_library = NULL;
+    }
+
+    hui_font_initialized = 0;
+}
+
+/* =========================================================
+   UTF-8 DECODER
+   ========================================================= */
+
+static uint32_t HUI_UTF8Decode(
+    const unsigned char **text)
+{
+    const unsigned char *p = *text;
+
+    uint32_t c;
+
+    if (p[0] < 0x80)
+    {
+        *text += 1;
+        return p[0];
+    }
+
+    if (p[0] >= 0xC2 &&
+        p[0] <= 0xDF &&
+        p[1] != 0 &&
+        (p[1] & 0xC0) == 0x80)
+    {
+        c = ((p[0] & 0x1F) << 6) |
+            (p[1] & 0x3F);
+
+        *text += 2;
+        return c;
+    }
+
+    if (p[0] >= 0xE0 &&
+        p[0] <= 0xEF &&
+        p[1] != 0 &&
+        p[2] != 0 &&
+        (p[1] & 0xC0) == 0x80 &&
+        (p[2] & 0xC0) == 0x80)
+    {
+        c = ((p[0] & 0x0F) << 12) |
+            ((p[1] & 0x3F) << 6) |
+            (p[2] & 0x3F);
+
+        *text += 3;
+
+        if (c >= 0x800 &&
+            !(c >= 0xD800 && c <= 0xDFFF))
+            return c;
+    }
+
+    if (p[0] >= 0xF0 &&
+        p[0] <= 0xF4 &&
+        p[1] != 0 &&
+        p[2] != 0 &&
+        p[3] != 0 &&
+        (p[1] & 0xC0) == 0x80 &&
+        (p[2] & 0xC0) == 0x80 &&
+        (p[3] & 0xC0) == 0x80)
+    {
+        c = ((p[0] & 7) << 18) |
+            ((p[1] & 0x3F) << 12) |
+            ((p[2] & 0x3F) << 6) |
+            (p[3] & 0x3F);
+
+        *text += 4;
+
+        if (c >= 0x10000 && c <= 0x10FFFF)
+            return c;
+    }
+
+    *text += 1;
+
+    return 0xFFFD;
+}
+
+/* =========================================================
+   TEXT WIDTH
+   ========================================================= */
+
+static int HUI_TextWidth(
+    const char *text,
+    unsigned int pixel_size)
+{
+    if (!hui_font_initialized || !text)
+        return 0;
+
+    if (FT_Set_Pixel_Sizes(
+        hui_ft_face, 0, pixel_size))
+        return 0;
+
+    int64_t width = 0;
+
+    FT_UInt previous = 0;
+
+    const unsigned char *cursor =
+        (const unsigned char *)text;
+
+    while (*cursor)
+    {
+        uint32_t character =
+            HUI_UTF8Decode(&cursor);
+
+        FT_UInt glyph =
+            FT_Get_Char_Index(hui_ft_face, character);
+
+        if (previous && glyph &&
+            FT_HAS_KERNING(hui_ft_face))
+        {
+            FT_Vector kerning;
+
+            if (!FT_Get_Kerning(
+                hui_ft_face,
+                previous,
+                glyph,
+                FT_KERNING_DEFAULT,
+                &kerning))
+            {
+                width += kerning.x;
+            }
+        }
+
+        if (FT_Load_Glyph(
+            hui_ft_face,
+            glyph,
+            FT_LOAD_DEFAULT))
+            return (int)(width / 64);
+
+        width += hui_ft_face->glyph->advance.x;
+
+        previous = glyph;
+    }
+
+    return (int)(width / 64);
+}
+
+/* =========================================================
+   FREE TYPE TEXT RENDERING
+   ========================================================= */
+
+HUI_Result HUI_DrawTextSized(
+    int x,
+    int y,
+    const char *text,
+    unsigned int pixel_size)
+{
+    if (!HUI_IsReady())
+        return HUI_NOT_INITIALIZED;
+
+    if (!hui_font_initialized)
+        return HUI_FONT_ERROR;
+
+    if (!text || pixel_size == 0 ||
+        pixel_size > HUI_MAX_FONT_SIZE)
+        return HUI_INVALID_ARGUMENT;
+
+    if (FT_Set_Pixel_Sizes(
+        hui_ft_face,
+        0,
+        pixel_size))
+        return HUI_FONT_ERROR;
+
+    int ascender =
+        (int)(hui_ft_face->size->metrics.ascender >> 6);
+
+    int line_height =
+        (int)(hui_ft_face->size->metrics.height >> 6);
+
+    if (line_height <= 0)
+        line_height = (int)pixel_size;
+
+    int64_t pen_x = (int64_t)x * 64;
+
+    int baseline_y = y + ascender;
+
+    FT_UInt previous_glyph = 0;
+
+    const unsigned char *cursor =
+        (const unsigned char *)text;
+
+    while (*cursor)
+    {
+        uint32_t character =
+            HUI_UTF8Decode(&cursor);
+
+        if (character == '\n')
+        {
+            pen_x = (int64_t)x * 64;
+
+            baseline_y += line_height;
+
+            previous_glyph = 0;
+
+            continue;
+        }
+
+        if (character == '\t')
+        {
+            pen_x +=
+                hui_ft_face->size->metrics.max_advance * 4;
+
+            previous_glyph = 0;
+
+            continue;
+        }
+
+        FT_UInt glyph =
+            FT_Get_Char_Index(hui_ft_face, character);
+
+        if (previous_glyph && glyph &&
+            FT_HAS_KERNING(hui_ft_face))
+        {
+            FT_Vector kerning;
+
+            if (!FT_Get_Kerning(
+                hui_ft_face,
+                previous_glyph,
+                glyph,
+                FT_KERNING_DEFAULT,
+                &kerning))
+            {
+                pen_x += kerning.x;
+            }
+        }
+
+        if (FT_Load_Glyph(
+            hui_ft_face,
+            glyph,
+            FT_LOAD_DEFAULT))
+            return HUI_FONT_ERROR;
+
+        /*
+         * Slight synthetic emboldening.
+         * Gives HM-OS a slightly heavier default appearance.
+         */
+        FT_GlyphSlot_Embolden(hui_ft_face->glyph);
+
+        if (FT_Render_Glyph(
+            hui_ft_face->glyph,
+            FT_RENDER_MODE_NORMAL))
+            return HUI_FONT_ERROR;
+
+        FT_GlyphSlot slot = hui_ft_face->glyph;
+
+        FT_Bitmap *bitmap = &slot->bitmap;
+
+        int64_t draw_x =
+            (pen_x >> 6) + slot->bitmap_left;
+
+        int64_t draw_y =
+            (int64_t)baseline_y - slot->bitmap_top;
+
+        for (unsigned int row = 0;
+             row < bitmap->rows;
+             row++)
+        {
+            const unsigned char *pixels;
+
+            if (bitmap->pitch >= 0)
+            {
+                pixels = bitmap->buffer +
+                    (size_t)row * bitmap->pitch;
+            }
+            else
+            {
+                pixels = bitmap->buffer +
+                    (size_t)(bitmap->rows - 1 - row) *
+                    (size_t)(-bitmap->pitch);
+            }
+
+            for (unsigned int column = 0;
+                 column < bitmap->width;
+                 column++)
+            {
+                uint8_t coverage = 0;
+
+                if (bitmap->pixel_mode == FT_PIXEL_MODE_GRAY)
+                {
+                    coverage = pixels[column];
+
+                    if (bitmap->num_grays > 1 &&
+                        bitmap->num_grays != 256)
+                    {
+                        coverage = (uint8_t)(
+                            (unsigned int)coverage * 255 /
+                            (bitmap->num_grays - 1)
+                        );
+                    }
+                }
+                else if (bitmap->pixel_mode == FT_PIXEL_MODE_MONO)
+                {
+                    coverage =
+                        (pixels[column >> 3] &
+                         (0x80 >> (column & 7))) ? 255 : 0;
+                }
+                else
+                {
+                    return HUI_UNSUPPORTED;
+                }
+
+                int64_t px = draw_x + column;
+                int64_t py = draw_y + row;
+
+                if (coverage &&
+                    px >= INT_MIN && px <= INT_MAX &&
+                    py >= INT_MIN && py <= INT_MAX)
+                {
+                    HUI_BlendPixel(
+                        (int)px,
+                        (int)py,
+                        current_color,
+                        coverage
+                    );
+                }
+            }
+        }
+
+        pen_x += slot->advance.x;
+
+        previous_glyph = glyph;
+    }
+
+    return HUI_OK;
+}
+
+/*
+ * Compatibility function.
+ *
+ * Existing HM-UI code can still call:
+ *
+ * HUI_DrawText(x, y, "Hello", 1);
+ *
+ * Scale 1 = 14 pixels.
+ */
+
+HUI_Result HUI_DrawText(
+    int x,
+    int y,
+    const char *text,
+    int scale)
+{
+    if (scale < 1 || scale > 16)
+        return HUI_INVALID_ARGUMENT;
+
+    return HUI_DrawTextSized(
+        x,
+        y,
+        text,
+        (unsigned int)(14 * scale)
+    );
+}
+
+/* =========================================================
+   WORD WRAPPING
+   ========================================================= */
+
+static HUI_Result HUI_DrawTextWrapped(
+    int x,
+    int y,
+    const char *text,
+    unsigned int pixel_size,
+    int maximum_width)
+{
+    if (!text || maximum_width <= 0)
+        return HUI_INVALID_ARGUMENT;
+
+    char word[HUI_MAX_ERROR_TEXT];
+
+    size_t word_length = 0;
+
+    int current_x = x;
+
+    int line_height = (int)pixel_size + 5;
+
+    const char *cursor = text;
+
+    while (*cursor)
+    {
+        if (*cursor == '\n')
+        {
+            if (word_length)
+            {
+                word[word_length] = '\0';
+
+                HUI_DrawTextSized(
+                    current_x, y, word, pixel_size
+                );
+
+                current_x += HUI_TextWidth(word, pixel_size);
+
+                word_length = 0;
+            }
+
+            current_x = x;
+            y += line_height;
+
+            cursor++;
+
+            continue;
+        }
+
+        if (*cursor == ' ' || *cursor == '\t')
+        {
+            if (word_length)
+            {
+                word[word_length] = '\0';
+
+                int width =
+                    HUI_TextWidth(word, pixel_size);
+
+                if (current_x != x &&
+                    current_x + width > x + maximum_width)
+                {
+                    current_x = x;
+                    y += line_height;
+                }
+
+                HUI_DrawTextSized(
+                    current_x, y, word, pixel_size
+                );
+
+                current_x += width;
+
+                word_length = 0;
+            }
+
+            current_x += (int)pixel_size / 3;
+
+            cursor++;
+
+            continue;
+        }
+
+        if (word_length < sizeof(word) - 1)
+            word[word_length++] = *cursor;
+
+        cursor++;
+    }
+
+    if (word_length)
+    {
+        word[word_length] = '\0';
+
+        int width =
+            HUI_TextWidth(word, pixel_size);
+
+        if (current_x != x &&
+            current_x + width > x + maximum_width)
+        {
+            current_x = x;
+            y += line_height;
+        }
+
+        HUI_DrawTextSized(
+            current_x, y, word, pixel_size
+        );
+    }
+
+    return HUI_OK;
+}
+
+/* =========================================================
+   DISPLAY INITIALIZATION
+   ========================================================= */
+
+HUI_Result HUI_Init(HUI_Platform requested_platform)
+{
+    if (initialized)
+        return HUI_ALREADY_EXISTS;
+
+    if (requested_platform != HUI_PLATFORM_AUTO &&
+        !HUI_IsValidPlatform(requested_platform))
+        return HUI_INVALID_ARGUMENT;
+
+    HUI_Platform config_platform =
+        HUI_ReadPlatform();
+
+    if (HUI_IsValidPlatform(config_platform))
+        hui_platform = config_platform;
+    else
+        hui_platform = requested_platform;
+
+    if (!HUI_IsValidPlatform(hui_platform))
+    {
+        fprintf(stderr,
+            "HM-UI ERROR: Platform is not configured.\n"
+            "REASON: HM-UI could not determine the platform.\n"
+            "SOLUTION: Set HM_OS_PLATFORM in /con/hm-os.conf.\n");
+
+        return HUI_ERROR;
+    }
+
+    fb_fd = open(HUI_FRAMEBUFFER_PATH, O_RDWR);
+
+    if (fb_fd < 0)
+    {
+        fprintf(stderr,
+            "HM-UI ERROR: Cannot open the framebuffer.\n"
+            "DEVICE: %s\n"
+            "REASON: %s\n"
+            "SOLUTION: Check HM-fb0 and its permissions.\n",
+            HUI_FRAMEBUFFER_PATH,
+            strerror(errno));
+
+        return HUI_ERROR;
+    }
+
+    if (ioctl(fb_fd, FBIOGET_FSCREENINFO, &fb_fix) < 0 ||
+        ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) < 0)
+    {
+        fprintf(stderr,
+            "HM-UI ERROR: Cannot read framebuffer information.\n"
+            "REASON: %s\n"
+            "SOLUTION: Check the framebuffer driver.\n",
+            strerror(errno));
+
+        goto init_error;
+    }
+
+    if (fb_var.bits_per_pixel != 16 &&
+        fb_var.bits_per_pixel != 24 &&
+        fb_var.bits_per_pixel != 32)
+    {
+        fprintf(stderr,
+            "HM-UI ERROR: Unsupported framebuffer format.\n"
+            "SUPPORTED: 16, 24, and 32 bits per pixel.\n");
+
+        goto init_unsupported;
+    }
+
+    if (!fb_var.xres || !fb_var.yres ||
+        !fb_fix.line_length || !fb_fix.smem_len)
+    {
+        fprintf(stderr,
+            "HM-UI ERROR: Invalid framebuffer dimensions.\n");
+
+        goto init_error;
+    }
+
+    if (!fb_var.red.length ||
+        !fb_var.green.length ||
+        !fb_var.blue.length)
+    {
+        fprintf(stderr,
+            "HM-UI ERROR: Invalid framebuffer color format.\n");
+
+        goto init_unsupported;
+    }
+
+    unsigned int bytes =
+        fb_var.bits_per_pixel / 8;
+
+    uint64_t required =
+        (uint64_t)(fb_var.yoffset + fb_var.yres) *
+        fb_fix.line_length;
+
+    if (fb_var.xoffset + fb_var.xres >
+        fb_var.xres_virtual ||
+        fb_var.yoffset + fb_var.yres >
+        fb_var.yres_virtual ||
+        required > fb_fix.smem_len ||
+        fb_fix.line_length <
+        (fb_var.xoffset + fb_var.xres) * bytes)
+    {
+        fprintf(stderr,
+            "HM-UI ERROR: Framebuffer memory layout is invalid.\n"
+            "SOLUTION: Check the display driver and framebuffer mode.\n");
+
+        goto init_error;
+    }
+
+    fb_size = fb_fix.smem_len;
+
+    fb = mmap(
+        NULL,
+        fb_size,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED,
+        fb_fd,
+        0
+    );
+
+    if (fb == MAP_FAILED)
+    {
+        fb = NULL;
+
+        fprintf(stderr,
+            "HM-UI ERROR: Cannot map framebuffer memory.\n"
+            "REASON: %s\n"
+            "SOLUTION: Check framebuffer permissions and memory.\n",
+            strerror(errno));
+
+        goto init_error;
+    }
+
+    /* Initialize FreeType. */
+
+    if (HUI_FontInit() != HUI_OK)
+        goto init_error;
+
+    memset(windows, 0, sizeof(windows));
+    memset(dock_items, 0, sizeof(dock_items));
+
+    window_count = 0;
+    dock_count = 0;
+
+    next_window_id = 1;
+
+    focused_window = -1;
+    dragging_window = -1;
+
+    fullscreen_active = 0;
+    error_visible = 0;
+
+    dock_visible = 1;
+    dock_y_offset = 0;
+
+    pointer_down = 0;
+
+    initialized = 1;
+
+    printf("HM-UI: Initialized.\n");
+
+    printf("HM-UI: Display: %ux%u\n",
+        fb_var.xres,
+        fb_var.yres);
+
+    printf("HM-UI: Platform: %s\n",
+        hui_platform == HUI_PLATFORM_DESKTOP ?
+        "DESKTOP" : "MOBILE");
+
+    printf("HM-UI: Font: DejaVu Sans.\n");
+    printf("HM-UI: Font renderer: FreeType.\n");
+
+    return HUI_OK;
+
+init_unsupported:
+
+    if (fb_fd >= 0)
+        close(fb_fd);
+
+    fb_fd = -1;
+
+    return HUI_UNSUPPORTED;
+
+init_error:
+
+    if (fb && fb != MAP_FAILED)
+        munmap(fb, fb_size);
+
+    fb = NULL;
+    fb_size = 0;
+
+    if (fb_fd >= 0)
+        close(fb_fd);
+
+    fb_fd = -1;
+
+    HUI_FontShutdown();
+
+    return HUI_ERROR;
+}
+
+/* =========================================================
+   DISPLAY INFORMATION
+   ========================================================= */
+
+int HUI_GetWidth(void)
+{
+    return HUI_IsReady() ? (int)fb_var.xres : 0;
+}
+
+int HUI_GetHeight(void)
+{
+    return HUI_IsReady() ? (int)fb_var.yres : 0;
+}
+
+/* =========================================================
+   RECTANGLES
    ========================================================= */
 
 static HUI_Result HUI_FillRect(
@@ -462,21 +1346,19 @@ static HUI_Result HUI_FillRect(
     int start_y = HUI_Max(y, 0);
 
     int end_x = (int)HUI_Min(
-        right > INT_MAX ? INT_MAX : (int)right,
+        (int)(right > INT_MAX ? INT_MAX : right),
         (int)fb_var.xres
     );
 
     int end_y = (int)HUI_Min(
-        bottom > INT_MAX ? INT_MAX : (int)bottom,
+        (int)(bottom > INT_MAX ? INT_MAX : bottom),
         (int)fb_var.yres
     );
 
     for (int py = start_y; py < end_y; py++)
     {
         for (int px = start_x; px < end_x; px++)
-        {
             HUI_PutPixel(px, py);
-        }
     }
 
     return HUI_OK;
@@ -508,35 +1390,46 @@ static HUI_Result HUI_FillRoundedRect(
     if (radius == 0)
         return HUI_FillRect(x, y, width, height);
 
+    int64_t right_edge = (int64_t)x + width;
+    int64_t bottom_edge = (int64_t)y + height;
+
     int left = HUI_Max(x, 0);
     int top = HUI_Max(y, 0);
 
-    int right = HUI_Min(x + width, (int)fb_var.xres);
-    int bottom = HUI_Min(y + height, (int)fb_var.yres);
+    int right = (int)HUI_Min(
+        (int)(right_edge > INT_MAX ? INT_MAX : right_edge),
+        (int)fb_var.xres
+    );
 
-    int radius_squared = radius * radius;
+    int bottom = (int)HUI_Min(
+        (int)(bottom_edge > INT_MAX ? INT_MAX : bottom_edge),
+        (int)fb_var.yres
+    );
+
+    int64_t radius_squared =
+        (int64_t)radius * radius;
 
     for (int py = top; py < bottom; py++)
     {
         for (int px = left; px < right; px++)
         {
-            int cx = px;
-            int cy = py;
+            int64_t cx = px;
+            int64_t cy = py;
 
-            if (px < x + radius)
-                cx = x + radius;
+            if ((int64_t)px < (int64_t)x + radius)
+                cx = (int64_t)x + radius;
 
-            else if (px >= x + width - radius)
-                cx = x + width - radius - 1;
+            else if ((int64_t)px >= right_edge - radius)
+                cx = right_edge - radius - 1;
 
-            if (py < y + radius)
-                cy = y + radius;
+            if ((int64_t)py < (int64_t)y + radius)
+                cy = (int64_t)y + radius;
 
-            else if (py >= y + height - radius)
-                cy = y + height - radius - 1;
+            else if ((int64_t)py >= bottom_edge - radius)
+                cy = bottom_edge - radius - 1;
 
-            int dx = px - cx;
-            int dy = py - cy;
+            int64_t dx = (int64_t)px - cx;
+            int64_t dy = (int64_t)py - cy;
 
             if (dx * dx + dy * dy <= radius_squared)
                 HUI_PutPixel(px, py);
@@ -547,8 +1440,81 @@ static HUI_Result HUI_FillRoundedRect(
 }
 
 /* =========================================================
-   LINE DRAWING
+   LINE CLIPPING AND DRAWING
    ========================================================= */
+
+static int HUI_ClipLine(
+    double *x1,
+    double *y1,
+    double *x2,
+    double *y2)
+{
+    double xmin = 0;
+    double ymin = 0;
+
+    double xmax = fb_var.xres - 1;
+    double ymax = fb_var.yres - 1;
+
+    double dx = *x2 - *x1;
+    double dy = *y2 - *y1;
+
+    double p[4] =
+    {
+        -dx, dx, -dy, dy
+    };
+
+    double q[4] =
+    {
+        *x1 - xmin,
+        xmax - *x1,
+        *y1 - ymin,
+        ymax - *y1
+    };
+
+    double t0 = 0;
+    double t1 = 1;
+
+    for (int i = 0; i < 4; i++)
+    {
+        if (p[i] == 0)
+        {
+            if (q[i] < 0)
+                return 0;
+        }
+        else
+        {
+            double r = q[i] / p[i];
+
+            if (p[i] < 0)
+            {
+                if (r > t1)
+                    return 0;
+
+                if (r > t0)
+                    t0 = r;
+            }
+            else
+            {
+                if (r < t0)
+                    return 0;
+
+                if (r < t1)
+                    t1 = r;
+            }
+        }
+    }
+
+    double original_x = *x1;
+    double original_y = *y1;
+
+    *x1 = original_x + t0 * dx;
+    *y1 = original_y + t0 * dy;
+
+    *x2 = original_x + t1 * dx;
+    *y2 = original_y + t1 * dy;
+
+    return 1;
+}
 
 static HUI_Result HUI_DrawLineInternal(
     int x1,
@@ -559,19 +1525,33 @@ static HUI_Result HUI_DrawLineInternal(
     if (!HUI_IsReady())
         return HUI_NOT_INITIALIZED;
 
-    int64_t dx = llabs((int64_t)x2 - x1);
-    int64_t dy = llabs((int64_t)y2 - y1);
+    double ax = x1;
+    double ay = y1;
+    double bx = x2;
+    double by = y2;
 
-    int sx = x1 < x2 ? 1 : -1;
-    int sy = y1 < y2 ? 1 : -1;
+    if (!HUI_ClipLine(&ax, &ay, &bx, &by))
+        return HUI_OK;
+
+    int ix1 = (int)lround(ax);
+    int iy1 = (int)lround(ay);
+
+    int ix2 = (int)lround(bx);
+    int iy2 = (int)lround(by);
+
+    int64_t dx = llabs((int64_t)ix2 - ix1);
+    int64_t dy = llabs((int64_t)iy2 - iy1);
+
+    int sx = ix1 < ix2 ? 1 : -1;
+    int sy = iy1 < iy2 ? 1 : -1;
 
     int64_t error = dx - dy;
 
     for (;;)
     {
-        HUI_PutPixel(x1, y1);
+        HUI_PutPixel(ix1, iy1);
 
-        if (x1 == x2 && y1 == y2)
+        if (ix1 == ix2 && iy1 == iy2)
             break;
 
         int64_t e2 = error * 2;
@@ -579,13 +1559,13 @@ static HUI_Result HUI_DrawLineInternal(
         if (e2 > -dy)
         {
             error -= dy;
-            x1 += sx;
+            ix1 += sx;
         }
 
         if (e2 < dx)
         {
             error += dx;
-            y1 += sy;
+            iy1 += sy;
         }
     }
 
@@ -602,381 +1582,7 @@ HUI_Result HUI_DrawLine(
 }
 
 /* =========================================================
-   SIMPLE BUILT-IN FONT
-   5x7 FONT, UPPERCASE LETTERS AND NUMBERS
-   ========================================================= */
-
-static const uint8_t hui_font[36][5] =
-{
-    { 0x3E,0x51,0x49,0x45,0x3E }, /* 0 */
-    { 0x00,0x42,0x7F,0x40,0x00 }, /* 1 */
-    { 0x42,0x61,0x51,0x49,0x46 }, /* 2 */
-    { 0x21,0x41,0x45,0x4B,0x31 }, /* 3 */
-    { 0x18,0x14,0x12,0x7F,0x10 }, /* 4 */
-    { 0x27,0x45,0x45,0x45,0x39 }, /* 5 */
-    { 0x3C,0x4A,0x49,0x49,0x30 }, /* 6 */
-    { 0x01,0x71,0x09,0x05,0x03 }, /* 7 */
-    { 0x36,0x49,0x49,0x49,0x36 }, /* 8 */
-    { 0x06,0x49,0x49,0x29,0x1E }, /* 9 */
-
-    { 0x7E,0x11,0x11,0x11,0x7E }, /* A */
-    { 0x7F,0x49,0x49,0x49,0x36 }, /* B */
-    { 0x3E,0x41,0x41,0x41,0x22 }, /* C */
-    { 0x7F,0x41,0x41,0x22,0x1C }, /* D */
-    { 0x7F,0x49,0x49,0x49,0x41 }, /* E */
-    { 0x7F,0x09,0x09,0x09,0x01 }, /* F */
-    { 0x3E,0x41,0x49,0x49,0x7A }, /* G */
-    { 0x7F,0x08,0x08,0x08,0x7F }, /* H */
-    { 0x00,0x41,0x7F,0x41,0x00 }, /* I */
-    { 0x20,0x40,0x41,0x3F,0x01 }, /* J */
-    { 0x7F,0x08,0x14,0x22,0x41 }, /* K */
-    { 0x7F,0x40,0x40,0x40,0x40 }, /* L */
-    { 0x7F,0x02,0x0C,0x02,0x7F }, /* M */
-    { 0x7F,0x04,0x08,0x10,0x7F }, /* N */
-    { 0x3E,0x41,0x41,0x41,0x3E }, /* O */
-    { 0x7F,0x09,0x09,0x09,0x06 }, /* P */
-    { 0x3E,0x41,0x51,0x21,0x5E }, /* Q */
-    { 0x7F,0x09,0x19,0x29,0x46 }, /* R */
-    { 0x46,0x49,0x49,0x49,0x31 }, /* S */
-    { 0x01,0x01,0x7F,0x01,0x01 }, /* T */
-    { 0x3F,0x40,0x40,0x40,0x3F }, /* U */
-    { 0x1F,0x20,0x40,0x20,0x1F }, /* V */
-    { 0x3F,0x40,0x38,0x40,0x3F }, /* W */
-    { 0x63,0x14,0x08,0x14,0x63 }, /* X */
-    { 0x07,0x08,0x70,0x08,0x07 }, /* Y */
-    { 0x61,0x51,0x49,0x45,0x43 }  /* Z */
-};
-
-static int HUI_GetGlyphIndex(char c)
-{
-    if (c >= '0' && c <= '9')
-        return c - '0';
-
-    if (c >= 'a' && c <= 'z')
-        c -= 32;
-
-    if (c >= 'A' && c <= 'Z')
-        return 10 + c - 'A';
-
-    return -1;
-}
-
-static void HUI_DrawCharacter(
-    int x,
-    int y,
-    char c,
-    int scale)
-{
-    if (scale < 1)
-        scale = 1;
-
-    int index = HUI_GetGlyphIndex(c);
-
-    if (c == ' ')
-        return;
-
-    if (index >= 0)
-    {
-        for (int col = 0; col < 5; col++)
-        {
-            for (int row = 0; row < 7; row++)
-            {
-                if (hui_font[index][col] & (1 << row))
-                {
-                    HUI_FillRect(
-                        x + col * scale,
-                        y + row * scale,
-                        scale,
-                        scale
-                    );
-                }
-            }
-        }
-
-        return;
-    }
-
-    /* Basic punctuation */
-
-    if (c == '.')
-        HUI_FillRect(x + 2 * scale, y + 6 * scale,
-                     scale, scale);
-
-    else if (c == ':')
-    {
-        HUI_FillRect(x + 2 * scale, y + 2 * scale,
-                     scale, scale);
-        HUI_FillRect(x + 2 * scale, y + 5 * scale,
-                     scale, scale);
-    }
-    else if (c == '-')
-        HUI_FillRect(x + scale, y + 3 * scale,
-                     3 * scale, scale);
-
-    else if (c == '/')
-        HUI_DrawLineInternal(
-            x + 4 * scale, y,
-            x, y + 6 * scale
-        );
-
-    else if (c == '!')
-    {
-        HUI_FillRect(x + 2 * scale, y,
-                     scale, 5 * scale);
-        HUI_FillRect(x + 2 * scale, y + 6 * scale,
-                     scale, scale);
-    }
-    else if (c == '?')
-    {
-        HUI_DrawLineInternal(x, y + scale, x + 2 * scale, y);
-        HUI_DrawLineInternal(x + 2 * scale, y,
-                             x + 4 * scale, y + scale);
-        HUI_DrawLineInternal(x + 4 * scale, y + scale,
-                             x + 2 * scale, y + 3 * scale);
-        HUI_FillRect(x + 2 * scale, y + 5 * scale,
-                     scale, scale);
-    }
-    else if (c == '_')
-        HUI_FillRect(x, y + 6 * scale, 5 * scale, scale);
-}
-
-HUI_Result HUI_DrawText(
-    int x,
-    int y,
-    const char *text,
-    int scale)
-{
-    if (!HUI_IsReady())
-        return HUI_NOT_INITIALIZED;
-
-    if (!text || scale < 1 || scale > 8)
-        return HUI_INVALID_ARGUMENT;
-
-    int start_x = x;
-
-    for (size_t i = 0; text[i]; i++)
-    {
-        if (text[i] == '\n')
-        {
-            x = start_x;
-            y += 9 * scale;
-            continue;
-        }
-
-        HUI_DrawCharacter(x, y, text[i], scale);
-
-        x += 6 * scale;
-    }
-
-    return HUI_OK;
-}
-
-/* =========================================================
-   DISPLAY INITIALIZATION
-   ========================================================= */
-
-HUI_Result HUI_Init(HUI_Platform requested_platform)
-{
-    if (initialized)
-        return HUI_ALREADY_EXISTS;
-
-    if (requested_platform != HUI_PLATFORM_AUTO &&
-        !HUI_IsValidPlatform(requested_platform))
-        return HUI_INVALID_ARGUMENT;
-
-    HUI_Platform config_platform = HUI_ReadPlatform();
-
-    if (HUI_IsValidPlatform(config_platform))
-        hui_platform = config_platform;
-    else
-        hui_platform = requested_platform;
-
-    if (!HUI_IsValidPlatform(hui_platform))
-    {
-        fprintf(stderr,
-            "H-UI ERROR: Platform is not configured.\n"
-            "SOLUTION: Set HM_OS_PLATFORM in /con/hm-os.conf.\n");
-
-        return HUI_ERROR;
-    }
-
-    fb_fd = open(HUI_FRAMEBUFFER_PATH, O_RDWR);
-
-    if (fb_fd < 0)
-    {
-        fprintf(stderr,
-            "H-UI ERROR: Cannot open framebuffer.\n"
-            "DEVICE: %s\n"
-            "REASON: %s\n"
-            "SOLUTION: Check that HM-fb0 exists and is accessible.\n",
-            HUI_FRAMEBUFFER_PATH,
-            strerror(errno));
-
-        return HUI_ERROR;
-    }
-
-    if (ioctl(fb_fd, FBIOGET_FSCREENINFO, &fb_fix) < 0 ||
-        ioctl(fb_fd, FBIOGET_VSCREENINFO, &fb_var) < 0)
-    {
-        fprintf(stderr,
-            "H-UI ERROR: Cannot read framebuffer information.\n"
-            "SOLUTION: Check the framebuffer driver.\n");
-
-        close(fb_fd);
-        fb_fd = -1;
-
-        return HUI_ERROR;
-    }
-
-    if (fb_var.bits_per_pixel != 16 &&
-        fb_var.bits_per_pixel != 24 &&
-        fb_var.bits_per_pixel != 32)
-    {
-        fprintf(stderr,
-            "H-UI ERROR: Unsupported framebuffer format.\n"
-            "SUPPORTED: 16, 24, and 32 bits per pixel.\n");
-
-        close(fb_fd);
-        fb_fd = -1;
-
-        return HUI_UNSUPPORTED;
-    }
-
-    if (!fb_var.xres || !fb_var.yres ||
-        !fb_fix.line_length || !fb_fix.smem_len)
-    {
-        fprintf(stderr,
-            "H-UI ERROR: Invalid framebuffer dimensions.\n");
-
-        close(fb_fd);
-        fb_fd = -1;
-
-        return HUI_ERROR;
-    }
-
-    if (!fb_var.red.length ||
-        !fb_var.green.length ||
-        !fb_var.blue.length)
-    {
-        fprintf(stderr,
-            "H-UI ERROR: Invalid framebuffer color format.\n");
-
-        close(fb_fd);
-        fb_fd = -1;
-
-        return HUI_UNSUPPORTED;
-    }
-
-    fb_size = fb_fix.smem_len;
-
-    fb = mmap(
-        NULL,
-        fb_size,
-        PROT_READ | PROT_WRITE,
-        MAP_SHARED,
-        fb_fd,
-        0
-    );
-
-    if (fb == MAP_FAILED)
-    {
-        fb = NULL;
-
-        fprintf(stderr,
-            "H-UI ERROR: Cannot map framebuffer memory.\n"
-            "REASON: %s\n",
-            strerror(errno));
-
-        close(fb_fd);
-        fb_fd = -1;
-
-        return HUI_ERROR;
-    }
-
-    memset(windows, 0, sizeof(windows));
-    memset(dock_items, 0, sizeof(dock_items));
-
-    window_count = 0;
-    dock_count = 0;
-
-    next_window_id = 1;
-    focused_window = -1;
-    dragging_window = -1;
-
-    fullscreen_active = 0;
-    error_visible = 0;
-
-    dock_visible = 1;
-    dock_y_offset = 0;
-
-    initialized = 1;
-
-    printf("H-UI: Initialized.\n");
-    printf("H-UI: Display: %ux%u\n",
-        fb_var.xres, fb_var.yres);
-
-    printf("H-UI: Framebuffer: %s\n",
-        HUI_FRAMEBUFFER_PATH);
-
-    printf("H-UI: Platform: %s\n",
-        hui_platform == HUI_PLATFORM_DESKTOP ?
-        "DESKTOP" : "MOBILE");
-
-    return HUI_OK;
-}
-
-/* =========================================================
-   DISPLAY INFORMATION
-   ========================================================= */
-
-int HUI_GetWidth(void)
-{
-    return HUI_IsReady() ? (int)fb_var.xres : 0;
-}
-
-int HUI_GetHeight(void)
-{
-    return HUI_IsReady() ? (int)fb_var.yres : 0;
-}
-
-/* =========================================================
-   DISPLAY CLEARING
-   ========================================================= */
-
-HUI_Result HUI_Clear(
-    uint8_t red,
-    uint8_t green,
-    uint8_t blue)
-{
-    if (!HUI_IsReady())
-        return HUI_NOT_INITIALIZED;
-
-    HUI_Color previous = current_color;
-
-    current_color = HUI_ColorMake(red, green, blue);
-
-    HUI_FillRect(
-        0, 0,
-        (int)fb_var.xres,
-        (int)fb_var.yres
-    );
-
-    current_color = previous;
-
-    return HUI_OK;
-}
-
-HUI_Result HUI_ClearTheme(void)
-{
-    return HUI_Clear(
-        hui_theme.background.red,
-        hui_theme.background.green,
-        hui_theme.background.blue
-    );
-}
-
-/* =========================================================
-   SHAPES
+   SHAPE API
    ========================================================= */
 
 HUI_Result HUI_DrawShape(
@@ -1003,13 +1609,25 @@ HUI_Result HUI_DrawShape(
         double cx = x + rx;
         double cy = y + ry;
 
-        for (int py = HUI_Max(y, 0);
-             py < HUI_Min(y + height, (int)fb_var.yres);
-             py++)
+        int64_t right = (int64_t)x + width;
+        int64_t bottom = (int64_t)y + height;
+
+        int left = HUI_Max(x, 0);
+        int top = HUI_Max(y, 0);
+
+        int end_x = (int)HUI_Min(
+            (int)(right > INT_MAX ? INT_MAX : right),
+            (int)fb_var.xres
+        );
+
+        int end_y = (int)HUI_Min(
+            (int)(bottom > INT_MAX ? INT_MAX : bottom),
+            (int)fb_var.yres
+        );
+
+        for (int py = top; py < end_y; py++)
         {
-            for (int px = HUI_Max(x, 0);
-                 px < HUI_Min(x + width, (int)fb_var.xres);
-                 px++)
+            for (int px = left; px < end_x; px++)
             {
                 double dx = (px + 0.5 - cx) / rx;
                 double dy = (py + 0.5 - cy) / ry;
@@ -1026,6 +1644,44 @@ HUI_Result HUI_DrawShape(
 }
 
 /* =========================================================
+   DISPLAY CLEARING
+   ========================================================= */
+
+HUI_Result HUI_Clear(
+    uint8_t red,
+    uint8_t green,
+    uint8_t blue)
+{
+    if (!HUI_IsReady())
+        return HUI_NOT_INITIALIZED;
+
+    HUI_Color previous = current_color;
+
+    current_color =
+        HUI_ColorMake(red, green, blue);
+
+    HUI_FillRect(
+        0,
+        0,
+        (int)fb_var.xres,
+        (int)fb_var.yres
+    );
+
+    current_color = previous;
+
+    return HUI_OK;
+}
+
+HUI_Result HUI_ClearTheme(void)
+{
+    return HUI_Clear(
+        hui_theme.background.red,
+        hui_theme.background.green,
+        hui_theme.background.blue
+    );
+}
+
+/* =========================================================
    WINDOW LOOKUP
    ========================================================= */
 
@@ -1033,7 +1689,8 @@ static HUI_Window *HUI_FindWindow(int id)
 {
     for (int i = 0; i < HUI_MAX_WINDOWS; i++)
     {
-        if (windows[i].active && windows[i].id == id)
+        if (windows[i].active &&
+            windows[i].id == id)
             return &windows[i];
     }
 
@@ -1109,10 +1766,12 @@ int HUI_WindowCreate(
 
     window->background = hui_theme.surface;
 
-    if (title)
-        snprintf(window->title, sizeof(window->title), "%s", title);
-    else
-        strcpy(window->title, "HM-OS APP");
+    snprintf(
+        window->title,
+        sizeof(window->title),
+        "%s",
+        title ? title : "HM-OS APP"
+    );
 
     window_order[window_count++] = window->id;
 
@@ -1148,7 +1807,8 @@ HUI_Result HUI_WindowClose(int id)
     if (focused_window == id)
     {
         focused_window =
-            window_count ? window_order[window_count - 1] : -1;
+            window_count ?
+            window_order[window_count - 1] : -1;
     }
 
     if (dragging_window == id)
@@ -1161,7 +1821,10 @@ HUI_Result HUI_WindowClose(int id)
    WINDOW MOVE
    ========================================================= */
 
-HUI_Result HUI_WindowMove(int id, int x, int y)
+HUI_Result HUI_WindowMove(
+    int id,
+    int x,
+    int y)
 {
     HUI_Window *window = HUI_FindWindow(id);
 
@@ -1239,7 +1902,8 @@ HUI_Result HUI_WindowSetBackground(
     if (!window)
         return HUI_NOT_FOUND;
 
-    window->background = HUI_ColorMake(red, green, blue);
+    window->background =
+        HUI_ColorMake(red, green, blue);
 
     return HUI_OK;
 }
@@ -1248,7 +1912,9 @@ HUI_Result HUI_WindowSetBackground(
    WINDOW VISIBILITY
    ========================================================= */
 
-HUI_Result HUI_WindowSetVisible(int id, int visible)
+HUI_Result HUI_WindowSetVisible(
+    int id,
+    int visible)
 {
     HUI_Window *window = HUI_FindWindow(id);
 
@@ -1322,10 +1988,10 @@ HUI_Result HUI_WindowDraw(int id)
 
     /* Title bar */
 
-    if (id == focused_window)
-        current_color = hui_theme.accent;
-    else
-        current_color = hui_theme.surface_secondary;
+    current_color =
+        id == focused_window ?
+        hui_theme.accent :
+        hui_theme.surface_secondary;
 
     HUI_FillRoundedRect(
         window->x,
@@ -1334,8 +2000,6 @@ HUI_Result HUI_WindowDraw(int id)
         HUI_TITLEBAR_HEIGHT + 8,
         hui_theme.corner_radius
     );
-
-    /* Cover the lower title-bar corners */
 
     HUI_FillRect(
         window->x,
@@ -1348,11 +2012,11 @@ HUI_Result HUI_WindowDraw(int id)
 
     current_color = HUI_ColorMake(255, 255, 255);
 
-    HUI_DrawText(
-        window->x + 12,
-        window->y + 11,
+    HUI_DrawTextSized(
+        window->x + 14,
+        window->y + 9,
         window->title,
-        1
+        15
     );
 
     /* Close button */
@@ -1360,14 +2024,14 @@ HUI_Result HUI_WindowDraw(int id)
     current_color = hui_theme.error;
 
     HUI_FillRoundedRect(
-        window->x + window->width - 25,
-        window->y + 7,
+        window->x + window->width - 26,
+        window->y + 10,
         16,
         16,
         6
     );
 
-    /* Border */
+    /* Bottom border */
 
     current_color = hui_theme.border;
 
@@ -1421,37 +2085,60 @@ HUI_Result HUI_DockAdd(
     if (!HUI_IsReady())
         return HUI_NOT_INITIALIZED;
 
-    if (!title)
+    if (!title || id <= 0)
         return HUI_INVALID_ARGUMENT;
 
-    if (dock_count >= HUI_MAX_DOCK_ITEMS)
-        return HUI_OUT_OF_MEMORY;
-
-    for (int i = 0; i < dock_count; i++)
+    for (int i = 0; i < HUI_MAX_DOCK_ITEMS; i++)
     {
-        if (dock_items[i].active && dock_items[i].id == id)
+        if (dock_items[i].active &&
+            dock_items[i].id == id)
             return HUI_ALREADY_EXISTS;
     }
 
-    HUI_DockItem *item = &dock_items[dock_count++];
+    int slot = -1;
+
+    for (int i = 0; i < HUI_MAX_DOCK_ITEMS; i++)
+    {
+        if (!dock_items[i].active)
+        {
+            slot = i;
+            break;
+        }
+    }
+
+    if (slot < 0)
+        return HUI_OUT_OF_MEMORY;
+
+    HUI_DockItem *item = &dock_items[slot];
 
     item->id = id;
     item->active = 1;
 
-    snprintf(item->title, sizeof(item->title), "%s", title);
+    snprintf(
+        item->title,
+        sizeof(item->title),
+        "%s",
+        title
+    );
 
-    item->color = HUI_ColorMake(red, green, blue);
+    item->color =
+        HUI_ColorMake(red, green, blue);
+
+    dock_count++;
 
     return HUI_OK;
 }
 
 HUI_Result HUI_DockRemove(int id)
 {
-    for (int i = 0; i < dock_count; i++)
+    for (int i = 0; i < HUI_MAX_DOCK_ITEMS; i++)
     {
-        if (dock_items[i].active && dock_items[i].id == id)
+        if (dock_items[i].active &&
+            dock_items[i].id == id)
         {
             dock_items[i].active = 0;
+            dock_count--;
+
             return HUI_OK;
         }
     }
@@ -1462,12 +2149,14 @@ HUI_Result HUI_DockRemove(int id)
 HUI_Result HUI_DockSetVisible(int visible)
 {
     dock_visible = !!visible;
+
     return HUI_OK;
 }
 
 HUI_Result HUI_DockSetOffset(int offset)
 {
     dock_y_offset = offset;
+
     return HUI_OK;
 }
 
@@ -1483,28 +2172,33 @@ HUI_Result HUI_DockDraw(void)
     if (!dock_visible || fullscreen_active)
         return HUI_OK;
 
-    int count = 0;
+    if (hui_platform != HUI_PLATFORM_DESKTOP)
+        return HUI_UNSUPPORTED;
 
-    for (int i = 0; i < dock_count; i++)
-    {
-        if (dock_items[i].active)
-            count++;
-    }
-
-    if (!count)
+    if (!dock_count)
         return HUI_OK;
 
     int total_width =
-        count * HUI_DOCK_ITEM_SIZE +
-        (count - 1) * HUI_DOCK_GAP +
+        dock_count * HUI_DOCK_ITEM_SIZE +
+        (dock_count - 1) * HUI_DOCK_GAP +
         HUI_DOCK_PADDING * 2;
 
     int x = ((int)fb_var.xres - total_width) / 2;
 
-    int y = (int)fb_var.yres -
-            HUI_DOCK_HEIGHT -
-            12 +
-            dock_y_offset;
+    int y =
+        (int)fb_var.yres -
+        HUI_DOCK_HEIGHT - 12 +
+        dock_y_offset;
+
+    /* Keep the dock inside the display. */
+
+    x = HUI_Max(4, x);
+
+    y = HUI_Clamp(
+        y,
+        0,
+        (int)fb_var.yres - HUI_DOCK_HEIGHT
+    );
 
     HUI_Color previous = current_color;
 
@@ -1515,7 +2209,7 @@ HUI_Result HUI_DockDraw(void)
     HUI_FillRoundedRect(
         x,
         y,
-        total_width,
+        HUI_Min(total_width, (int)fb_var.xres - x - 4),
         HUI_DOCK_HEIGHT,
         20
     );
@@ -1525,15 +2219,15 @@ HUI_Result HUI_DockDraw(void)
     current_color = hui_theme.border;
 
     HUI_DrawLineInternal(
-        x + 12, y,
-        x + total_width - 12, y
+        x + 12,
+        y,
+        x + total_width - 12,
+        y
     );
-
-    /* Dock icons */
 
     int index = 0;
 
-    for (int i = 0; i < dock_count; i++)
+    for (int i = 0; i < HUI_MAX_DOCK_ITEMS; i++)
     {
         if (!dock_items[i].active)
             continue;
@@ -1595,39 +2289,39 @@ HUI_Result HUI_DockDraw(void)
 
 int HUI_DockHitTest(int x, int y)
 {
-    if (!HUI_IsReady() || !dock_visible || fullscreen_active)
-        return HUI_NOT_FOUND;
-
-    int count = 0;
-
-    for (int i = 0; i < dock_count; i++)
-    {
-        if (dock_items[i].active)
-            count++;
-    }
-
-    if (!count)
+    if (!HUI_IsReady() ||
+        !dock_visible ||
+        fullscreen_active ||
+        !dock_count)
         return HUI_NOT_FOUND;
 
     int total_width =
-        count * HUI_DOCK_ITEM_SIZE +
-        (count - 1) * HUI_DOCK_GAP +
+        dock_count * HUI_DOCK_ITEM_SIZE +
+        (dock_count - 1) * HUI_DOCK_GAP +
         HUI_DOCK_PADDING * 2;
 
-    int dock_x = ((int)fb_var.xres - total_width) / 2;
+    int dock_x = HUI_Max(
+        4,
+        ((int)fb_var.xres - total_width) / 2
+    );
 
-    int dock_y = (int)fb_var.yres -
-                 HUI_DOCK_HEIGHT -
-                 12 +
-                 dock_y_offset;
+    int dock_y = HUI_Clamp(
+        (int)fb_var.yres -
+        HUI_DOCK_HEIGHT - 12 +
+        dock_y_offset,
+        0,
+        (int)fb_var.yres - HUI_DOCK_HEIGHT
+    );
 
-    if (x < dock_x || x >= dock_x + total_width ||
-        y < dock_y || y >= dock_y + HUI_DOCK_HEIGHT)
+    if (x < dock_x ||
+        x >= dock_x + total_width ||
+        y < dock_y ||
+        y >= dock_y + HUI_DOCK_HEIGHT)
         return HUI_NOT_FOUND;
 
     int index = 0;
 
-    for (int i = 0; i < dock_count; i++)
+    for (int i = 0; i < HUI_MAX_DOCK_ITEMS; i++)
     {
         if (!dock_items[i].active)
             continue;
@@ -1664,6 +2358,9 @@ HUI_Result HUI_PointerEvent(
     if (fullscreen_active)
         return HUI_UNSUPPORTED;
 
+    if (error_visible)
+        return HUI_ErrorPointerEvent(pressed);
+
     if (!pressed)
     {
         pointer_down = 0;
@@ -1680,7 +2377,8 @@ HUI_Result HUI_PointerEvent(
 
         if (dock_id >= 0)
         {
-            HUI_Window *dock_window = HUI_FindWindow(dock_id);
+            HUI_Window *dock_window =
+                HUI_FindWindow(dock_id);
 
             if (dock_window)
                 HUI_WindowFocus(dock_id);
@@ -1692,29 +2390,41 @@ HUI_Result HUI_PointerEvent(
         {
             int id = window_order[i];
 
-            HUI_Window *window = HUI_FindWindow(id);
+            HUI_Window *window =
+                HUI_FindWindow(id);
 
             if (!window || !window->visible)
                 continue;
 
+            int64_t right =
+                (int64_t)window->x + window->width;
+
+            int64_t bottom =
+                (int64_t)window->y + window->height;
+
             int inside =
                 x >= window->x &&
                 y >= window->y &&
-                x < window->x + window->width &&
-                y < window->y + window->height;
+                x < right &&
+                y < bottom;
 
             if (!inside)
                 continue;
 
             HUI_WindowFocus(id);
 
-            int close_x = window->x + window->width - 25;
+            int close_x =
+                window->x + window->width - 25;
+
             int close_y = window->y + 7;
 
-            if (x >= close_x && x < close_x + 16 &&
-                y >= close_y && y < close_y + 16)
+            if (x >= close_x &&
+                x < close_x + 16 &&
+                y >= close_y &&
+                y < close_y + 16)
             {
                 HUI_WindowClose(id);
+
                 return HUI_OK;
             }
 
@@ -1734,7 +2444,8 @@ HUI_Result HUI_PointerEvent(
 
     if (dragging_window >= 0)
     {
-        HUI_Window *window = HUI_FindWindow(dragging_window);
+        HUI_Window *window =
+            HUI_FindWindow(dragging_window);
 
         if (window)
         {
@@ -1790,6 +2501,7 @@ HUI_Result HUI_FullscreenEnd(void)
         return HUI_ERROR;
 
     fullscreen_active = 0;
+
     fullscreen_app[0] = '\0';
 
     HUI_ClearTheme();
@@ -1804,7 +2516,8 @@ int HUI_FullscreenActive(void)
 
 const char *HUI_FullscreenGetApp(void)
 {
-    return fullscreen_active ? fullscreen_app : NULL;
+    return fullscreen_active ?
+        fullscreen_app : NULL;
 }
 
 /* =========================================================
@@ -1822,9 +2535,26 @@ HUI_Result HUI_ShowError(
     if (!title || !message || !solution)
         return HUI_INVALID_ARGUMENT;
 
-    snprintf(error_title, sizeof(error_title), "%s", title);
-    snprintf(error_message, sizeof(error_message), "%s", message);
-    snprintf(error_solution, sizeof(error_solution), "%s", solution);
+    snprintf(
+        error_title,
+        sizeof(error_title),
+        "%s",
+        title
+    );
+
+    snprintf(
+        error_message,
+        sizeof(error_message),
+        "%s",
+        message
+    );
+
+    snprintf(
+        error_solution,
+        sizeof(error_solution),
+        "%s",
+        solution
+    );
 
     error_visible = 1;
 
@@ -1834,8 +2564,13 @@ HUI_Result HUI_ShowError(
 HUI_Result HUI_HideError(void)
 {
     error_visible = 0;
+
     return HUI_OK;
 }
+
+/* =========================================================
+   ERROR DRAWING
+   ========================================================= */
 
 HUI_Result HUI_DrawError(void)
 {
@@ -1847,21 +2582,29 @@ HUI_Result HUI_DrawError(void)
 
     HUI_Color previous = current_color;
 
-    int width = HUI_Min(440, (int)fb_var.xres - 30);
-    int height = 190;
+    int width = HUI_Min(
+        440,
+        (int)fb_var.xres - 30
+    );
 
-    if (width < 100 || (int)fb_var.yres < height + 30)
+    int height = HUI_Min(
+        260,
+        (int)fb_var.yres - 30
+    );
+
+    if (width < 100 || height < 130)
         return HUI_UNSUPPORTED;
 
     int x = ((int)fb_var.xres - width) / 2;
     int y = ((int)fb_var.yres - height) / 2;
 
-    /* Dim the background */
+    /* Dim background */
 
     current_color = HUI_ColorMake(10, 10, 15);
 
     HUI_FillRect(
-        0, 0,
+        0,
+        0,
         (int)fb_var.xres,
         (int)fb_var.yres
     );
@@ -1871,8 +2614,10 @@ HUI_Result HUI_DrawError(void)
     current_color = hui_theme.surface;
 
     HUI_FillRoundedRect(
-        x, y,
-        width, height,
+        x,
+        y,
+        width,
+        height,
         16
     );
 
@@ -1881,69 +2626,73 @@ HUI_Result HUI_DrawError(void)
     current_color = hui_theme.error;
 
     HUI_FillRoundedRect(
-        x, y,
-        width, 34,
+        x,
+        y,
+        width,
+        42,
         12
     );
 
     HUI_FillRect(
-        x, y + 18,
-        width, 16
+        x,
+        y + 20,
+        width,
+        22
     );
 
     /* Title */
 
     current_color = HUI_ColorMake(255, 255, 255);
 
-    HUI_DrawText(
-        x + 14,
+    HUI_DrawTextSized(
+        x + 15,
         y + 12,
         error_title,
-        1
+        16
     );
 
     /* Message */
 
     current_color = hui_theme.text;
 
-    HUI_DrawText(
-        x + 14,
-        y + 52,
+    HUI_DrawTextWrapped(
+        x + 15,
+        y + 58,
         error_message,
-        1
+        14,
+        width - 30
     );
 
     /* Solution label */
 
     current_color = hui_theme.accent;
 
-    HUI_DrawText(
-        x + 14,
-        y + 100,
-        "SOLUTION:",
-        1
+    HUI_DrawTextSized(
+        x + 15,
+        y + 145,
+        "WHAT YOU CAN DO",
+        13
     );
 
     /* Solution */
 
     current_color = hui_theme.secondary_text;
 
-    HUI_DrawText(
-        x + 14,
-        y + 118,
+    HUI_DrawTextWrapped(
+        x + 15,
+        y + 165,
         error_solution,
-        1
+        13,
+        width - 30
     );
-
-    /* Dismiss instruction */
 
     current_color = hui_theme.text;
 
-    HUI_DrawText(
-        x + 14,
-        y + height - 20,
-        "PRESS TO DISMISS",
-        1
+    HUI_DrawTextSized(
+        x + 15,
+        y + height - 23,
+        "Press to dismiss",
+        12
     );
 
     current_color = previous;
@@ -1967,7 +2716,7 @@ HUI_Result HUI_ErrorPointerEvent(int pressed)
 }
 
 /* =========================================================
-   FRAME DRAWING
+   FRAME RENDERING
    ========================================================= */
 
 HUI_Result HUI_Render(void)
@@ -1975,9 +2724,12 @@ HUI_Result HUI_Render(void)
     if (!HUI_IsReady())
         return HUI_NOT_INITIALIZED;
 
+    if (error_visible)
+        return HUI_DrawError();
+
     if (fullscreen_active)
     {
-        /* Fullscreen applications draw their own contents. */
+        /* Fullscreen apps draw their own contents. */
         return HUI_OK;
     }
 
@@ -1986,9 +2738,6 @@ HUI_Result HUI_Render(void)
         HUI_WindowDrawAll();
         HUI_DockDraw();
     }
-
-    if (error_visible)
-        HUI_DrawError();
 
     return HUI_OK;
 }
@@ -2016,6 +2765,8 @@ void HUI_Shutdown(void)
     memset(windows, 0, sizeof(windows));
     memset(dock_items, 0, sizeof(dock_items));
 
+    HUI_FontShutdown();
+
     if (fb && fb != MAP_FAILED)
         munmap(fb, fb_size);
 
@@ -2027,7 +2778,8 @@ void HUI_Shutdown(void)
     fb_size = 0;
 
     initialized = 0;
+
     hui_platform = HUI_PLATFORM_AUTO;
 
-    printf("H-UI: Shutdown complete.\n");
+    printf("HM-UI: Shutdown complete.\n");
 }
