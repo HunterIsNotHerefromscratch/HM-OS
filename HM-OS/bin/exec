@@ -1,0 +1,111 @@
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <errno.h>
+
+#define MAX_INPUT 4096
+#define MAX_ARGS 64
+
+int main(int argc, char *argv[])
+{
+    char input[MAX_INPUT];
+    char *args[MAX_ARGS];
+    char *start;
+    char *end;
+    char *token;
+    pid_t pid;
+    int status;
+
+    (void)argc;
+    (void)argv;
+
+    printf("Exec: ");
+
+    if (fgets(input, sizeof(input), stdin) == NULL)
+    {
+        fprintf(stderr, "Exec Error: Could not read input.\n");
+        return 1;
+    }
+
+    input[strcspn(input, "\n")] = '\0';
+
+    start = strchr(input, '(');
+    end = strrchr(input, ')');
+
+    if (start == NULL || end == NULL || end <= start)
+    {
+        fprintf(stderr, "Exec Error: Expected Exec(file). What happed: You putted in an unexpected velue. What you can do: not run the commad again..\n");
+        return 1;
+    }
+
+    *end = '\0';
+    start++;
+
+    token = strtok(start, " ,\t");
+
+    if (token == NULL)
+    {
+        fprintf(stderr, "Exec Error: No file specified. What happened: You didnt tell it what to execute. How you can fix this: actully tell it. IT DOES NOT READ MINDS.\n");
+        //ya ready right as if anyone would this it read minds LOL.
+        return 1;
+    }
+
+    int count = 0;
+    args[count++] = token;
+
+    while ((token = strtok(NULL, " ,\t")) != NULL)
+    {
+        if (count >= MAX_ARGS - 1)
+        {
+            fprintf(stderr, "Exec Error: Too many arguments. What Happened: Hou told it to do too much. How to fix it: tell it to do less stuff.\n");
+            //I think it got tired...
+            return 1;
+        }
+
+        args[count++] = token;
+    }
+
+    args[count] = NULL;
+
+    pid = fork();
+
+    if (pid < 0)
+    {
+        perror("Exec Error: Could not create process. How this happened: Could have happened for a billon reason. How to fix it: IDK.");
+        return 1;
+    }
+
+    if (pid == 0)
+    {
+        execv(args[0], args);
+
+        fprintf(stderr, "Exec Error: Could not execute %s: %s\n",
+                args[0], strerror(errno));
+
+        _exit(127);
+    }
+
+    if (waitpid(pid, &status, 0) < 0)
+    {
+        perror("Exec Error: Could not wait for process");
+        return 1;
+    }
+
+    if (WIFEXITED(status))
+    {
+        return WEXITSTATUS(status);
+    }
+
+    if (WIFSIGNALED(status))
+    {
+        fprintf(stderr, "Exec Error: Program terminated by signal %d.\n",
+                WTERMSIG(status));
+        return 128 + WTERMSIG(status);
+    }
+
+    return 1;
+}
