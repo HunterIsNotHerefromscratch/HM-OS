@@ -1,0 +1,52 @@
+//licensed under the MIT license.
+//Talk about reading!
+//equivalent of cat
+//linux cat of corse.
+//LOL.
+#include <stdio.h>
+#include <stdlib.h>
+
+#define BUFFER_SIZE 4096
+
+int main(int argc, char *argv[])
+{
+    FILE *file;
+    char buffer[BUFFER_SIZE];
+    size_t bytes_read;
+
+    if (argc != 2)
+    {
+        fprintf(stderr,
+                "Read Error: Please specify one file.\n"
+                "Usage: Read (file)\n");
+        return 1;
+    }
+
+    file = fopen(argv[1], "rb");
+
+    if (file == NULL)
+    {
+        perror("Read Error: Could not open file");
+        return 1;
+    }
+
+    while ((bytes_read = fread(buffer, 1, sizeof(buffer), file)) > 0)
+    {
+        if (fwrite(buffer, 1, bytes_read, stdout) != bytes_read)
+        {
+            fprintf(stderr, "\nRead Error: Could not display file contents.\n");
+            fclose(file);
+            return 1;
+        }
+    }
+
+    if (ferror(file))
+    {
+        fprintf(stderr, "\nRead Error: Failed while reading file.\n");
+        fclose(file);
+        return 1;
+    }
+
+    fclose(file);
+    return 0;
+}
