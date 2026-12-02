@@ -1,0 +1,104 @@
+//licensed under the MIT license.
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+#include <limits.h>
+#include <stdlib.h>
+
+#define MAX_INPUT 4096
+
+int main(void)
+{
+    char input[MAX_INPUT];
+    char confirmation[16];
+    char path[MAX_INPUT];
+    char *start;
+    char *end;
+    char *args;
+    int dont_ask = 0;
+
+    printf("remo: ");
+
+    if (fgets(input, sizeof(input), stdin) == NULL)
+    {
+        fprintf(stderr, "remo Error: Could not read input.\n");
+        return 1;
+    }
+
+    if (!strchr(input, '\n') && !feof(stdin))
+    {
+        fprintf(stderr, "remo Error: Input too long.\n");
+        return 1;
+    }
+
+    input[strcspn(input, "\r\n")] = '\0';
+
+    args = input;
+
+    while (*args == ' ' || *args == '\t')
+        args++;
+
+    if (strncmp(args, "-da", 3) == 0 &&
+        (args[3] == ' ' || args[3] == '\t'))
+    {
+        dont_ask = 1;
+        args += 3;
+    }
+
+    start = strchr(args, '(');
+    end = strrchr(args, ')');
+
+    if (start == NULL || end == NULL || end <= start)
+    {
+        fprintf(stderr,
+                "remo Error: Expected remo(file) or remo -da (file).\n");
+        return 1;
+    }
+
+    *end = '\0';
+    start++;
+
+    while (*start == ' ' || *start == '\t')
+        start++;
+
+    size_t length = strlen(start);
+
+    while (length > 0 &&
+           (start[length - 1] == ' ' || start[length - 1] == '\t'))
+    {
+        start[--length] = '\0';
+    }
+
+    if (length == 0 || length >= sizeof(path))
+    {
+        fprintf(stderr, "remo Error: Invalid file path.\n");
+        return 1;
+    }
+
+    strcpy(path, start);
+
+    if (!dont_ask)
+    {
+        printf("Delete '%s'? (yes/no): ", path);
+
+        if (fgets(confirmation, sizeof(confirmation), stdin) == NULL)
+            return 1;
+
+        confirmation[strcspn(confirmation, "\r\n")] = '\0';
+
+        if (strcmp(confirmation, "yes") != 0)
+        {
+            printf("remo: Deletion cancelled.\n");
+            return 0;
+        }
+    }
+
+    if (remove(path) != 0)
+    {
+        perror("remo Error: Could not remove file");
+        return 1;
+    }
+
+    printf("remo: File removed successfully.\n");
+    return 0;
+}
