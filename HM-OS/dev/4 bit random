@@ -1,0 +1,22 @@
+// licensed under the MIT license.
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+
+int main(void)
+{
+    srand((unsigned int)time(NULL));
+
+    unsigned int number = (unsigned int)(rand() % 16);
+
+    printf("4-bit random: ");
+
+    for (int bit = 3; bit >= 0; bit--)
+    {
+        printf("%u", (number >> bit) & 1u);
+    }
+
+    printf("\n");
+
+    return 0;
+}
