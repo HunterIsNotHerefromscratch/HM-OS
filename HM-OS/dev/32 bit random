@@ -1,0 +1,24 @@
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <time.h>
+
+int main(void)
+{
+    srand((unsigned int)time(NULL));
+
+    uint32_t number =
+        ((uint32_t)(unsigned int)rand() << 16) ^
+        (uint32_t)(unsigned int)rand();
+
+    printf("32-bit random: ");
+
+    for (int bit = 31; bit >= 0; bit--)
+    {
+        printf("%u", (number >> bit) & 1u);
+    }
+
+    printf("\n");
+
+    return 0;
+}
