@@ -1,9 +1,9 @@
 NAME="HM-OS"
-PRETTY_NAME="HM-OS Pre-alpha 1.1.1"
+PRETTY_NAME="HM-OS Pre-alpha 1.1.2"
 ID=hmos
 ID_LIKE=linux 7.4-RC4
-VERSION="1.1.1
-VERSION_ID="2"
+VERSION="1.1.2"
+VERSION_ID="3"
 GRAPHICAL_ID="3"
 VERSION_CODENAME=pre-alpha
 HOME_URL="https://example.com"
