@@ -1,0 +1,138 @@
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+
+#define RANDOM_LETTERS 10
+
+static const char LETTERS[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+static int GetRandomBytes(unsigned char *buffer, size_t length)
+{
+    int fd = open("/dev/urandom", O_RDONLY);
+
+    if (fd < 0)
+        return -1;
+
+    size_t received = 0;
+
+    while (received < length)
+    {
+        ssize_t amount = read(
+            fd,
+            buffer + received,
+            length - received
+        );
+
+        if (amount < 0)
+        {
+            if (errno == EINTR)
+                continue;
+
+            close(fd);
+            return -1;
+        }
+
+        if (amount == 0)
+        {
+            close(fd);
+            return -1;
+        }
+
+        received += (size_t)amount;
+    }
+
+    close(fd);
+    return 0;
+}
+
+/* Generate 10 random uppercase letters. */
+static int GenerateLetters(char *output)
+{
+    unsigned char random_bytes[RANDOM_LETTERS];
+
+    if (GetRandomBytes(random_bytes, sizeof(random_bytes)) < 0)
+        return -1;
+
+    for (int i = 0; i < RANDOM_LETTERS; i++)
+        output[i] = LETTERS[random_bytes[i] % 26];
+
+    output[RANDOM_LETTERS] = '\0';
+
+    return 0;
+}
+
+/* Convert a decimal number into base 3. */
+static void ConvertToBase3(uint64_t number, char *output, size_t size)
+{
+    char temporary[64];
+    size_t length = 0;
+
+    if (number == 0)
+    {
+        snprintf(output, size, "0");
+        return;
+    }
+
+    while (number > 0 && length < sizeof(temporary))
+    {
+        temporary[length++] = '0' + (number % 3);
+        number /= 3;
+    }
+
+    size_t position = 0;
+
+    while (length > 0 && position + 1 < size)
+        output[position++] = temporary[--length];
+
+    output[position] = '\0';
+}
+
+int main(void)
+{
+    char letters[RANDOM_LETTERS + 1];
+    char year_base3[64];
+
+    /* Part 1: Random letters. */
+    if (GenerateLetters(letters) < 0)
+    {
+        perror("Random HM: Random generation failed");
+        return 1;
+    }
+
+    /* Part 2: Unix time in base 10. */
+    time_t unix_time = time(NULL);
+
+    if (unix_time == (time_t)-1 || unix_time < 0)
+    {
+        fprintf(stderr, "Random HM: Could not get Unix time.\n");
+        return 1;
+    }
+
+    /* Part 3: Current year in base 3. */
+    time_t now = time(NULL);
+    struct tm *utc_time = gmtime(&now);
+
+    if (utc_time == NULL)
+    {
+        fprintf(stderr, "Random HM: Could not get current year.\n");
+        return 1;
+    }
+
+    uint64_t year = (uint64_t)(utc_time->tm_year + 1900);
+
+    ConvertToBase3(year, year_base3, sizeof(year_base3));
+
+    /* Final identifier. */
+    printf("%s-%lld-%s\n",
+           letters,
+           (long long)unix_time,
+           year_base3);
+
+    return 0;
+}
