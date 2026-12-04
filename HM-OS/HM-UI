@@ -593,7 +593,8 @@ static HUI_Result HUI_FontInit(void)
     {
         fprintf(stderr,
             "HM-UI ERROR: FreeType could not initialize.\n"
-            "SOLUTION: Check that FreeType is installed.\n");
+            "WHY THIS MIGHT HAVE HAPPENED: You deleted it. or app deleted it. or something deleted it. or it just cant be found.\n"
+            "SULOTOIN: Mybe re-install FreeType?\n"
 
         return HUI_FONT_ERROR;
     }
@@ -628,7 +629,7 @@ static HUI_Result HUI_FontInit(void)
 
     hui_font_initialized = 1;
 
-    printf("HM-UI: DejaVu Sans loaded.\n");
+    printf("HM-UI: DejaVu Sans loaded. YAYYYYYYYYYYY!\n");
 
     return HUI_OK;
 }
