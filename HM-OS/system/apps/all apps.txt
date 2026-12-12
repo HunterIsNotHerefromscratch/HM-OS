@@ -1,2 +1,2 @@
 All apps in system/apps:
-None as of now.
+Notepad (in dev): the text editor, like a notepad! the name speeks for itself!
