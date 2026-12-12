@@ -16,7 +16,6 @@
  * FreeType font rendering.
  */
 
- // Licenced under MIT license 
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
