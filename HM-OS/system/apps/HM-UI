@@ -1002,7 +1002,7 @@ HUI_Result HUI_DrawText(
    WORD WRAPPING
    ========================================================= */
 
-static HUI_Result HUI_DrawTextWrapped(
+HUI_Result HUI_DrawTextWrapped(
     int x,
     int y,
     const char *text,
@@ -1327,7 +1327,7 @@ int HUI_GetHeight(void)
    RECTANGLES
    ========================================================= */
 
-static HUI_Result HUI_FillRect(
+HUI_Result HUI_FillRect(
     int x,
     int y,
     int width,
@@ -1368,7 +1368,7 @@ static HUI_Result HUI_FillRect(
    ROUNDED RECTANGLES
    ========================================================= */
 
-static HUI_Result HUI_FillRoundedRect(
+HUI_Result HUI_FillRoundedRect(
     int x,
     int y,
     int width,
