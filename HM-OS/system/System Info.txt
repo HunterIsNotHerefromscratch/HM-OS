@@ -1,2 +1,2 @@
 This is the info about the system FOLDER, not the SYSTEM itself. just the folder. here we go:
-There are no folders inside system yet.
+apps: were all apps live
